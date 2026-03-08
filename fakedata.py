@@ -1,41 +1,25 @@
 """
 Digital Twin – Floating Gate Dosimeter
 =======================================
-Simulates four FGMOS-based radiation sensors with temperature compensation,
-recharge cycles, dose-rate reconstruction, and realistic environment profiles.
+Controls
+--------
+  Temperature  Base + optional sinusoidal modulation (amp / period / noise)
+  Dose Rate    Base + optional sinusoidal modulation (amp / period / noise)
 
-Architecture
-------------
-  SimConfig              – all tunable simulation parameters (frozen dataclass)
-  SensorConfig           – per-sensor physical parameters  (frozen dataclass)
-  SensorState            – mutable per-sensor run-time state
-  DosimeterSimulator     – physics engine + data arrays
-  EnvironmentProfile     – abstract base for T(t) + dose(t) profiles
-    LunarDayProfile      – Lunar equatorial surface  (LRO CRaTER / Diviner data)
-    ISSOrbitProfile      – Low Earth Orbit at ~400 km (ISS DOSTEL / MISSE data)
-    MarsSurfaceProfile   – Mars equatorial surface   (Perseverance RAD / MEDA)
-    DeepSpaceProfile     – Interplanetary beyond magnetosphere (MESSENGER/Voyager)
-    EarthBaselineProfile – Temperate ground-level lab
-  Dashboard              – Matplotlib UI with 2×2 plots + side control panel
-
-Usage
------
-  python fakedata.py
-
-To add a sensor : append a SensorConfig to SENSOR_CONFIGS.
-To add a profile: subclass EnvironmentProfile and append to PROFILES.
+  formula:
+    T(t)   = base_T + amp_T * sin(2π t / period_T)  + N(0, σ_T)
+    D(t)   = max(0, base_D + amp_D * sin(2π t / period_D))  ×  (1 + N(0, σ_D))
 """
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Dict, List
 
 import matplotlib.gridspec as gridspec
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.widgets import Button, RadioButtons, Slider
+from matplotlib.widgets import Button, Slider
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -44,247 +28,35 @@ from matplotlib.widgets import Button, RadioButtons, Slider
 
 @dataclass(frozen=True)
 class SimConfig:
-    dt: float               = 0.251                 # sampling interval (s)
-    t_total: float          = 6 * 3600              # total simulated time (s)
-    sensitivity: float      = 70_000                # Hz / Gy
-    noise_std: float        = 150                   # Hz – sensor measurement noise
-    temp_noise_std: float   = 20                    # Hz – reference channel noise
-    min_freq: float         = 50_000                # Hz – recharge threshold
-    max_freq: float         = 90_000                # Hz – post-recharge reset
-    recharge_time: float    = 1.0                   # s
-    moving_avg_window: int  = 100                   # samples for dose-rate smoothing
-    temp_coeff_hz_per_c: float = -475.0             # Hz / °C  (= -1900/4)
-    temp_ref_c: float       = 25.0                  # reference temperature (°C)
-    init_dose_rate: float   = 0.327e-3 / 86400      # Gy/s  (initial slider value)
-    sim_speed_init: float   = 50.0                  # default speed multiplier
+    dt: float                  = 0.251
+    t_total: float             = 6 * 3600
+    noise_std: float           = 150          # Hz  – sensor measurement noise
+    temp_noise_std: float      = 20           # Hz  – reference channel noise
+    min_freq: float            = 50_000
+    max_freq: float            = 90_000
+    recharge_time: float       = 1.0
+    moving_avg_window: int     = 100
+    temp_coeff_hz_per_c: float = -475.0       # Hz / °C
+    temp_ref_c: float          = 25.0
 
 
 @dataclass(frozen=True)
 class SensorConfig:
-    name: str                   # unique key      e.g. "S1"
-    label: str                  # display label   e.g. "S1 (outside)"
-    location: str               # "outside" | "inside"
-    start_freq: float           # Hz
-    sens_factor: float          # sensitivity multiplier (inside > outside)
-    ref_base: float             # Hz – baseline reference frequency
-    temp_ref_slope: float       # scaling of temp shift onto this sensor
+    name: str
+    label: str
+    location: str
+    start_freq: float
+    sensitivity: float          # Hz / Gy  (individual per sensor)
+    ref_base: float
+    temp_ref_slope: float
 
 
 SENSOR_CONFIGS: List[SensorConfig] = [
-    SensorConfig("S1", "S1 (outside)", "outside", 90_000, 1.0, 70_200, 1.626),
-    SensorConfig("S2", "S2 (outside)", "outside", 85_000, 1.0, 69_800, 1.595),
-    SensorConfig("S3", "S3 (inside)",  "inside",  90_000, 1.6, 70_500, 1.538),
-    SensorConfig("S4", "S4 (inside)",  "inside",  85_000, 1.6, 69_500, 1.462),
+    SensorConfig("S1", "S1 (outside)", "outside", 90_000,  70_000, 70_200, 1.626),
+    SensorConfig("S2", "S2 (outside)", "outside", 85_000,  70_000, 69_800, 1.595),
+    SensorConfig("S3", "S3 (inside)",  "inside",  90_000, 112_000, 70_500, 1.538),
+    SensorConfig("S4", "S4 (inside)",  "inside",  85_000, 112_000, 69_500, 1.462),
 ]
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# ENVIRONMENT PROFILES
-# ══════════════════════════════════════════════════════════════════════════════
-
-class EnvironmentProfile(ABC):
-    """Abstract base providing temperature (°C) and dose rate (Gy/s) at time t.
-
-    Subclasses implement `_temperature_trend` and `_dose_rate_trend` which give
-    the deterministic signal.  Gaussian noise is mixed in at this level and
-    scaled by `noise_mult` (0 = clean, 1 = nominal, 2 = high variability).
-
-    `period_scale` stretches (>1) or compresses (<1) the cycle period uniformly.
-    """
-
-    name: str
-    description: str
-    color: str                  # accent colour used in the UI
-    _default_period: float      # compressed demo period (s)
-    _temp_noise_std: float      # °C  per step
-    _dose_noise_frac: float     # fractional std of dose-rate noise
-
-    @abstractmethod
-    def _temperature_trend(self, t: float, period: float) -> float:
-        """Deterministic temperature without noise."""
-
-    @abstractmethod
-    def _dose_rate_trend(self, t: float, period: float) -> float:
-        """Deterministic dose rate without noise."""
-
-    def temperature(self, t: float, period_scale: float = 1.0,
-                    noise_mult: float = 1.0) -> float:
-        trend = self._temperature_trend(t, self._default_period * period_scale)
-        return trend + np.random.normal(0, self._temp_noise_std * noise_mult)
-
-    def dose_rate(self, t: float, period_scale: float = 1.0,
-                  noise_mult: float = 1.0) -> float:
-        trend = self._dose_rate_trend(t, self._default_period * period_scale)
-        # Multiplicative noise keeps dose rate positive
-        sigma = self._dose_noise_frac * noise_mult
-        return max(0.0, trend * np.exp(np.random.normal(0, sigma)))
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-
-class LunarDayProfile(EnvironmentProfile):
-    """Lunar equatorial surface.
-
-    Temperature  (-173 °C night / +117 °C noon) based on LRO Diviner
-    measurements.  Shape: primary sinusoid + second harmonic to reproduce
-    the characteristic flat daytime peak and abrupt nightside cooling.
-
-    Radiation    ~316 μGy/day GCR from LRO CRaTER publication.
-    Bursts       Solar Particle Events (SPEs) modelled as periodic 15-min
-                 pulses (real events follow a Poisson process; this gives
-                 a representative demo cadence at ×12 dose multiplier).
-    """
-    name = "Lunar Day"
-    description = "Lunar equator: −173 °C / +117 °C  |  ~316 μGy/day GCR + SPE"
-    color = "#AED581"
-    _default_period   = 2 * 3600.0   # compressed from 29.5-day real period
-    _temp_noise_std   = 3.5
-    _dose_noise_frac  = 0.04
-    _SPE_INTERVAL = 5_400.0   # s between SPE events (90 min demo cadence)
-    _SPE_DURATION =   900.0   # s per event
-    _SPE_MULT     =    12.0   # dose rate multiplier during SPE
-
-    def _temperature_trend(self, t, period):
-        phi = 2 * np.pi * t / period
-        return -28.0 + 145.0 * np.sin(phi) + 15.0 * np.sin(2 * phi + np.pi / 6)
-
-    def _dose_rate_trend(self, t, period):
-        base = 3.66e-9  # Gy/s  (~316 μGy/day)
-        # Slow anti-correlation with solar activity
-        slow_phi = 2 * np.pi * t / (period * 4)
-        mod = 1.0 - 0.08 * np.sin(slow_phi)
-        spe = self._SPE_MULT if (t % self._SPE_INTERVAL) < self._SPE_DURATION else 1.0
-        return base * mod * spe
-
-
-class ISSOrbitProfile(EnvironmentProfile):
-    """Low Earth Orbit – ISS at ~400 km altitude.
-
-    Temperature  Sensor-platform cycles every 92 min orbit: warm in sunlit leg,
-                 cold in eclipse.  Based on ISS thermal environment and MISSE
-                 passive experiment mounting temperatures.
-
-    Radiation    ~700 μGy/day baseline (ISS DOSTEL).  South Atlantic Anomaly
-                 passes (3 per day, ~15 min each) deliver ×8 dose spike.
-    """
-    name = "ISS / LEO"
-    description = "LEO 400 km: ±28 °C per orbit  |  ~700 μGy/day + SAA ×8"
-    color = "#4FC3F7"
-    _default_period  = 92 * 60.0   # 92-minute orbital period
-    _temp_noise_std  = 1.5
-    _dose_noise_frac = 0.06
-    _SAA_OFFSET_FRAC = 0.62        # SAA entry at this fraction of orbit
-    _SAA_WIDTH_FRAC  = 0.15        # SAA spans this fraction of orbit
-    _SAA_MULT        = 8.0
-
-    def _temperature_trend(self, t, period):
-        phi = 2 * np.pi * t / period
-        return 7.0 + 22.0 * np.sin(phi) + 6.0 * np.sin(2 * phi)
-
-    def _dose_rate_trend(self, t, period):
-        base = 8.10e-9  # Gy/s  (~700 μGy/day)
-        frac = (t % period) / period
-        saa_end = self._SAA_OFFSET_FRAC + self._SAA_WIDTH_FRAC
-        in_saa  = self._SAA_OFFSET_FRAC <= frac < saa_end
-        return base * (self._SAA_MULT if in_saa else 1.0)
-
-
-class MarsSurfaceProfile(EnvironmentProfile):
-    """Mars equatorial surface – Jezero Crater region.
-
-    Temperature  −80 °C (pre-dawn) to +20 °C (afternoon) per Perseverance
-                 MEDA science team (Martian sol = 88 642 s ≈ 24 h 37 min).
-                 Compressed to 2-hour demo period.
-
-    Radiation    233 ± 12 μGy/day from Perseverance RAD (Hassler et al. 2021).
-                 Periodic dust-storm modulation: brief temperature spike and
-                 slight GCR attenuation from the thickening atmosphere.
-    """
-    name = "Mars Surface"
-    description = "Mars equator: −80 °C / +20 °C  |  233 μGy/day (RAD)"
-    color = "#FFB74D"
-    _default_period   = 2 * 3600.0
-    _temp_noise_std   = 2.5
-    _dose_noise_frac  = 0.035
-    _STORM_INTERVAL = 4 * 3600.0   # dust-storm event cadence (demo)
-    _STORM_DURATION =   600.0      # duration
-    _STORM_TEMP_ADD =    14.0      # °C warmer (dust absorption/reradiation)
-    _STORM_DOSE_MULT =   0.82      # GCR slightly attenuated by denser atmosphere
-
-    def _temperature_trend(self, t, period):
-        phi = 2 * np.pi * t / period - np.pi / 2
-        base  = -30.0 + 50.0 * np.sin(phi)
-        storm = self._STORM_TEMP_ADD if (t % self._STORM_INTERVAL) < self._STORM_DURATION else 0.0
-        return base + storm
-
-    def _dose_rate_trend(self, t, period):
-        base  = 2.70e-9  # Gy/s  (Perseverance RAD, ~233 μGy/day)
-        slow  = 1.0 + 0.05 * np.sin(2 * np.pi * t / (period * 6))
-        storm = self._STORM_DOSE_MULT if (t % self._STORM_INTERVAL) < self._STORM_DURATION else 1.0
-        return base * slow * storm
-
-
-class DeepSpaceProfile(EnvironmentProfile):
-    """Interplanetary space beyond Earth's magnetosphere.
-
-    Temperature  Slow thermal cycling from spacecraft spin / attitude changes.
-                 Representative range for a near-Earth-orbit departure: −55 °C
-                 to −10 °C, period ~1 h.
-
-    Radiation    GCR ~1 200 μGy/day (measured by MESSENGER en-route to Mercury
-                 and Voyager LECP instruments).  One large Solar Energetic
-                 Particle (SEP) event at t ≈ 4.5 h, lasting 1 h, ×50 dose.
-    """
-    name = "Deep Space"
-    description = "Interplanetary: −55 °C/−10 °C  |  ~1 200 μGy/day + SEP event"
-    color = "#CE93D8"
-    _default_period  = 1 * 3600.0
-    _temp_noise_std  = 1.8
-    _dose_noise_frac = 0.05
-    _SEP_START    = 4.5 * 3600.0
-    _SEP_DURATION = 1.0 * 3600.0
-    _SEP_MULT     = 50.0
-
-    def _temperature_trend(self, t, period):
-        phi = 2 * np.pi * t / period
-        return -33.0 + 22.0 * np.sin(phi) + 4.5 * np.cos(3 * phi)
-
-    def _dose_rate_trend(self, t, period):
-        base = 1.39e-8   # Gy/s  (~1 200 μGy/day)
-        sep  = self._SEP_MULT if self._SEP_START <= t < (self._SEP_START + self._SEP_DURATION) else 1.0
-        return base * sep
-
-
-class EarthBaselineProfile(EnvironmentProfile):
-    """Ground-level temperate lab / shielded facility.
-
-    Temperature  Gentle daily cycle 15–25 °C (compressed to 2 h default).
-    Radiation    Natural background ~2 μGy/day absorbed dose at surface
-                 (UNSCEAR 2008 – global mean terrestrial + cosmic component).
-    """
-    name = "Earth Baseline"
-    description = "Lab / ground level: 15–25 °C  |  ~2 μGy/day background"
-    color = "#80CBC4"
-    _default_period  = 2 * 3600.0
-    _temp_noise_std  = 0.4
-    _dose_noise_frac = 0.02
-
-    def _temperature_trend(self, t, period):
-        return 20.0 + 5.0 * np.sin(2 * np.pi * t / period - np.pi / 2)
-
-    def _dose_rate_trend(self, t, period):
-        return 2.31e-11  # Gy/s  (~2 μGy/day)
-
-
-PROFILES: List[EnvironmentProfile] = [
-    LunarDayProfile(),
-    ISSOrbitProfile(),
-    MarsSurfaceProfile(),
-    DeepSpaceProfile(),
-    EarthBaselineProfile(),
-]
-
-PROFILE_MAP: Dict[str, EnvironmentProfile] = {p.name: p for p in PROFILES}
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -292,119 +64,128 @@ PROFILE_MAP: Dict[str, EnvironmentProfile] = {p.name: p for p in PROFILES}
 # ══════════════════════════════════════════════════════════════════════════════
 
 class SensorState:
-    """Mutable run-time state for a single sensor."""
-
     def __init__(self, cfg: SensorConfig, window_size: int) -> None:
-        self.freq: float = float(cfg.start_freq)
-        self.recharge: int = 0
+        self.freq: float          = float(cfg.start_freq)
+        self.recharge: int        = 0
         self.just_recharged: bool = False
-        self.last_dose: float = np.nan
-        self.dose_window: np.ndarray = np.full(window_size, np.nan, dtype=float)
-        self.dose_idx: int = 0
+        self.last_dose: float     = np.nan
+        self.dose_window          = np.full(window_size, np.nan, dtype=float)
+        self.dose_idx: int        = 0
 
-    def append_dose(self, value: float) -> None:
-        self.dose_window[self.dose_idx % len(self.dose_window)] = value
+    def append_dose(self, v: float) -> None:
+        self.dose_window[self.dose_idx % len(self.dose_window)] = v
         self.dose_idx += 1
 
     def smoothed_dose(self) -> float:
-        finite = self.dose_window[np.isfinite(self.dose_window)]
-        return float(np.mean(finite)) if finite.size else np.nan
+        f = self.dose_window[np.isfinite(self.dose_window)]
+        return float(np.mean(f)) if f.size else np.nan
 
 
 class DosimeterSimulator:
-    """Manages data arrays and per-step physics for all sensors."""
-
     def __init__(self, cfg: SimConfig, sensors: List[SensorConfig]) -> None:
-        self.cfg = cfg
+        self.cfg     = cfg
         self.sensors = sensors
-        self.time = np.arange(0, cfg.t_total, cfg.dt)
-        self._alloc_arrays()
+        self.time    = np.arange(0, cfg.t_total, cfg.dt)
+        # Mutable runtime parameters (overridden each frame by Dashboard)
+        self.sensitivities: Dict[str, float] = {s.name: s.sensitivity for s in sensors}
+        self.noise_std    = cfg.noise_std     # Hz – measurement noise
+        self.see_enabled  = False
+        self.see_rate_hr  = 2.0               # events / simulated hour
+        self.see_mag_hz   = 1_000.0           # exponential scale (Hz)
+        self.glitch_enabled = False
+        self.glitch_rate    = 0.0             # probability per step (0–1)
+        self._alloc()
 
-    def _alloc_arrays(self) -> None:
+    def _alloc(self) -> None:
         n = len(self.time)
-        self.raw_data:  Dict[str, np.ndarray] = {s.name: np.full(n, np.nan) for s in self.sensors}
-        self.ref_data:  Dict[str, np.ndarray] = {s.name: np.full(n, np.nan) for s in self.sensors}
-        self.dose_data: Dict[str, np.ndarray] = {s.name: np.full(n, np.nan) for s in self.sensors}
-        self.cuml_data: Dict[str, np.ndarray] = {s.name: np.full(n, np.nan) for s in self.sensors}
-        self.state: Dict[str, SensorState] = {
-            s.name: SensorState(s, self.cfg.moving_avg_window) for s in self.sensors
-        }
+        self.raw_data  = {s.name: np.full(n, np.nan) for s in self.sensors}
+        self.ref_data  = {s.name: np.full(n, np.nan) for s in self.sensors}
+        self.dose_data = {s.name: np.full(n, np.nan) for s in self.sensors}
+        self.cuml_data = {s.name: np.full(n, np.nan) for s in self.sensors}
+        self.state     = {s.name: SensorState(s, self.cfg.moving_avg_window)
+                          for s in self.sensors}
 
     def reset(self) -> None:
-        """Wipe all data and restart per-sensor states."""
-        self._alloc_arrays()
+        self._alloc()
 
     def step(self, dose_rate: float, temperature_c: float, index: int) -> None:
-        """Advance simulation by one time-step for all sensors."""
-        cfg = self.cfg
-        recharge_samples = max(1, int(cfg.recharge_time / cfg.dt))
-        temp_delta = temperature_c - cfg.temp_ref_c
-        ref_temp_shift = cfg.temp_coeff_hz_per_c * temp_delta
+        cfg        = self.cfg
+        recharge_n = max(1, int(cfg.recharge_time / cfg.dt))
+        ref_shift  = cfg.temp_coeff_hz_per_c * (temperature_c - cfg.temp_ref_c)
 
         for s in self.sensors:
-            st = self.state[s.name]
-            temp_scaled_shift = ref_temp_shift * s.temp_ref_slope
+            st   = self.state[s.name]
+            tss  = ref_shift * s.temp_ref_slope
+            sens = self.sensitivities[s.name]
 
-            # Reference channel (temperature-only response)
-            ref_noise = np.random.normal(0, cfg.temp_noise_std)
-            self.ref_data[s.name][index] = s.ref_base + ref_temp_shift + ref_noise
+            ref_val = s.ref_base + ref_shift + np.random.normal(0, cfg.temp_noise_std)
+            self.ref_data[s.name][index] = ref_val
 
-            # Carry-forward cumulative dose
-            prev_cuml = self._prev_cuml(s.name, index)
-            dose_increment = (st.last_dose if np.isfinite(st.last_dose) else 0.0) * cfg.dt
+            prev_c = self._prev_cuml(s.name, index)
+            inc    = (st.last_dose if np.isfinite(st.last_dose) else 0.0) * cfg.dt
 
-            # ── Recharge cycle ────────────────────────────────────────────────
             if st.recharge > 0:
                 self.raw_data[s.name][index]  = np.nan
                 self.dose_data[s.name][index] = st.last_dose
-                self.cuml_data[s.name][index] = prev_cuml + dose_increment
+                self.cuml_data[s.name][index] = prev_c + inc
                 st.append_dose(np.nan)
                 st.recharge -= 1
                 if st.recharge == 0:
-                    st.freq = cfg.max_freq - temp_scaled_shift
+                    st.freq = cfg.max_freq - tss
                     st.just_recharged = True
                 continue
 
             if st.just_recharged:
                 self.raw_data[s.name][index]  = cfg.max_freq
                 st.just_recharged = False
-                st.freq = cfg.max_freq - temp_scaled_shift
+                st.freq = cfg.max_freq - tss
                 self.dose_data[s.name][index] = st.last_dose
-                self.cuml_data[s.name][index] = prev_cuml + dose_increment
+                self.cuml_data[s.name][index] = prev_c + inc
                 st.append_dose(np.nan)
                 continue
 
-            # ── Normal measurement ─────────────────────────────────────────────
-            slope    = -dose_rate * cfg.sensitivity * s.sens_factor
+            # ── Single Event Effect ───────────────────────────────────────────
+            if self.see_enabled and self.see_rate_hr > 0:
+                if np.random.random() < self.see_rate_hr / 3600.0 * cfg.dt:
+                    mag       = np.random.exponential(self.see_mag_hz)
+                    direction = -1 if np.random.random() < 0.8 else 1
+                    st.freq   = float(np.clip(st.freq + direction * mag,
+                                              cfg.min_freq, cfg.max_freq * 1.1))
+
+            # ── Normal measurement ────────────────────────────────────────────
+            slope     = -dose_rate * sens
             prev_true = st.freq
             new_true  = min(prev_true + slope * cfg.dt, prev_true)
-            raw_freq  = new_true + temp_scaled_shift + np.random.normal(0, cfg.noise_std)
+            raw_freq  = new_true + tss + np.random.normal(0, self.noise_std)
 
             if raw_freq <= cfg.min_freq:
-                st.recharge = recharge_samples
+                st.recharge = recharge_n
                 self.raw_data[s.name][index]  = np.nan
                 self.dose_data[s.name][index] = st.last_dose
-                self.cuml_data[s.name][index] = prev_cuml + dose_increment
+                self.cuml_data[s.name][index] = prev_c + inc
                 st.append_dose(np.nan)
                 continue
+
+            # ── Readout glitch: electronics reads reference channel ───────────
+            if self.glitch_enabled and np.random.random() < self.glitch_rate:
+                raw_freq = ref_val + np.random.normal(0, self.noise_std * 0.5)
 
             self.raw_data[s.name][index] = raw_freq
             st.freq = new_true
-
-            dose_raw = -((new_true - prev_true) / cfg.dt) / (cfg.sensitivity * s.sens_factor)
+            dose_raw = -((new_true - prev_true) / cfg.dt) / sens
             st.append_dose(dose_raw)
-            dose_smoothed = st.smoothed_dose()
-            if np.isfinite(dose_smoothed):
-                st.last_dose = dose_smoothed
+            ds = st.smoothed_dose()
+            if np.isfinite(ds):
+                st.last_dose = ds
             self.dose_data[s.name][index] = st.last_dose
-            self.cuml_data[s.name][index] = prev_cuml + (
+            self.cuml_data[s.name][index] = prev_c + (
                 st.last_dose if np.isfinite(st.last_dose) else 0.0
             ) * cfg.dt
 
-    def _prev_cuml(self, name: str, index: int) -> float:
-        if index == 0:
+    def _prev_cuml(self, name: str, idx: int) -> float:
+        if idx == 0:
             return 0.0
-        v = self.cuml_data[name][index - 1]
+        v = self.cuml_data[name][idx - 1]
         return float(v) if np.isfinite(v) else 0.0
 
 
@@ -414,107 +195,116 @@ class DosimeterSimulator:
 
 _SENSOR_COLORS = ["#4FC3F7", "#AED581", "#FFB74D", "#F06292"]
 
-# Theme palette
-_BG     = "#0D1117"   # figure background
-_PANEL  = "#161B22"   # axes / widget background
-_GRID   = "#30363D"   # gridlines, spines, separators
-_TEXT   = "#C9D1D9"   # body text
-_ACCENT = "#1F6FEB"   # slider fill
-_TRACK  = "#30363D"   # slider track
-_BLUE   = "#58A6FF"   # section headers
-_RED    = "#FF7B7B"   # reset button label
+_BG    = "#0D1117"
+_PANEL = "#161B22"
+_GRID  = "#30363D"
+_TEXT  = "#C9D1D9"
+_BLUE  = "#58A6FF"
+_DIM   = 0.30          # alpha when a control is inactive
 
-# Side-panel geometry (figure coordinates, figure is 18 × 10 inches)
-_X  = 0.748   # left edge of all side-panel elements
-_XC = 0.857   # centre  (for centred text)
-_W  = 0.218   # full widget width
-_SH = 0.022   # standard slider height
-_BH = 0.028   # standard button height
+# Side-panel geometry
+_X  = 0.748            # left edge
+_XC = 0.857            # centre
+_W  = 0.218            # width
+_SH = 0.022            # slider height
+_BH = 0.028            # button height
 
-# All y-positions are BOTTOM edge of the element unless marked (text)
+# Y positions – bottom edge for axes/sliders/buttons, centre for text labels
 _Y: Dict[str, float] = {
-    # Fixed header
-    "title"        : 0.965,   # text centre
-    # TIME WINDOW section
-    "tw_head"      : 0.934,   # text centre
-    "tw_btn"       : 0.898,
-    "tw_win_lbl"   : 0.882,   # text centre
-    "tw_win"       : 0.857,
-    # INPUT MODE section
-    "im_head"      : 0.826,   # text centre
-    "im_btn"       : 0.791,
-    # Conditional section header
-    "cond_head"    : 0.762,   # text centre
-    # ── PROFILE sub-section ──
-    "pr_radio"     : 0.568,   # bottom of radio axes (h=0.186)
-    "pr_period_lbl": 0.551,
-    "pr_period"    : 0.515,
-    "pr_dscale_lbl": 0.499,
-    "pr_dscale"    : 0.463,
-    "pr_noise_lbl" : 0.447,
-    "pr_noise"     : 0.411,
-    # ── MANUAL sub-section ──
-    "man_dose_lbl" : 0.734,
-    "man_dose"     : 0.698,
-    "man_temp_lbl" : 0.672,
-    "man_temp"     : 0.636,
-    # SIMULATION section
-    "sim_head"     : 0.375,   # text
-    "sim_spd_lbl"  : 0.357,
-    "sim_spd"      : 0.321,
-    "sim_reset"    : 0.260,
-    # LIVE READINGS section
-    "info_head"    : 0.218,
-    "info_t"       : 0.197,
-    "info_d"       : 0.174,
-    "info_c"       : 0.151,
-    "info_mode"    : 0.128,
+    "title"       : 0.962,
+
+    # ── SIMULATION ───────────────────────────────────────
+    "S_head"      : 0.940,
+    "S_spd_lbl"   : 0.917,  "S_spd_sl"  : 0.894,
+    "S_roll_btn"  : 0.856,
+    "S_reset"     : 0.808,  # height = _BH + 0.010 = 0.038
+
+    # ── TEMPERATURE ──────────────────────────────────────
+    "T_head"      : 0.775,
+    "T_mode_btn"  : 0.743,
+    "T_base_lbl"  : 0.719,  "T_base_sl" : 0.696,
+    "T_amp_lbl"   : 0.673,  "T_amp_sl"  : 0.650,
+    "T_per_lbl"   : 0.627,  "T_per_sl"  : 0.604,
+    "T_nse_lbl"   : 0.581,  "T_nse_sl"  : 0.558,
+
+    # ── DOSE RATE ─────────────────────────────────────────
+    "D_head"      : 0.532,
+    "D_mode_btn"  : 0.500,
+    "D_base_lbl"  : 0.476,  "D_base_sl" : 0.453,
+    "D_amp_lbl"   : 0.430,  "D_amp_sl"  : 0.407,
+    "D_per_lbl"   : 0.384,  "D_per_sl"  : 0.361,
+    "D_nse_lbl"   : 0.338,  "D_nse_sl"  : 0.315,
+
+    # ── SENSOR PARAMS ─────────────────────────────────────
+    "P_head"      : 0.291,
+    "P_sel"       : 0.264,  # bottom of 4 selector buttons
+    "P_sens_lbl"  : 0.238,  "P_sens_sl" : 0.215,
+    "P_noise_lbl" : 0.190,  "P_noise_sl": 0.167,
+
+    # ── ARTIFACTS ─────────────────────────────────────────
+    "A_head"      : 0.143,
+    "A_see_btn"   : 0.112,
+    "A_seer_sl"   : 0.082,  # SEE rate – label shown in button / valtext
+    "A_rdout_btn" : 0.050,
+    "A_sev_sl"    : 0.020,  # Readout severity – no label
 }
 
 
 class Dashboard:
-    """Matplotlib dashboard for the floating-gate dosimeter digital twin."""
 
-    def __init__(self, sim: DosimeterSimulator) -> None:
-        self.sim = sim
-        self._profile_mode: bool = False
-        self._rolling_mode: bool = False
-        self._active_profile: EnvironmentProfile = PROFILES[0]
-        self.sim_time: float = 0.0
-        self.current_index: int = 0
-        self._last_temp: float = sim.cfg.temp_ref_c
-        self._last_dose: float = sim.cfg.init_dose_rate
-        self._build_figure()
-        self._build_side_panel()
+    def __init__(self, sim: DosimeterSimulator, speed_init: float = 50.0) -> None:
+        self.sim           = sim
+        self.speed_init    = speed_init
+        self.sim_time      = 0.0
+        self.current_index = 0
+        self._rolling      = False
+        self._T_sinus      = False
+        self._D_sinus      = False
+        self._SEE_on       = False
+        self._glitch_on    = False
+        self._sel_idx      = 0                          # selected sensor index
+        self._sens_vals    = {s.name: s.sensitivity     # per-sensor live values
+                              for s in sim.sensors}
+        self._last_T       = sim.cfg.temp_ref_c
+        self._last_D       = 1e-5
+        self.temp_hist     = np.full(len(sim.time), np.nan)
 
-    # ── Figure / plot area ───────────────────────────────────────────────────
+        self._build_plots()
+        self._build_panel()
 
-    def _build_figure(self) -> None:
+    # ── Plots ─────────────────────────────────────────────────────────────────
+
+    def _build_plots(self) -> None:
         plt.style.use("dark_background")
         self.fig = plt.figure(figsize=(18, 10))
         self.fig.patch.set_facecolor(_BG)
         self.fig.suptitle(
             "Floating Gate Dosimeter  ·  Digital Twin",
-            fontsize=13, fontweight="bold", color="#E6EDF3", y=0.985,
+            fontsize=13, fontweight="bold", color="#E6EDF3", y=0.986,
         )
 
-        # Vertical separator bar between plots and panel
-        ax_sep = self.fig.add_axes([0.730, 0.02, 0.003, 0.96])
-        ax_sep.set_facecolor(_GRID); ax_sep.axis("off")
+        sep = self.fig.add_axes([0.730, 0.02, 0.002, 0.96])
+        sep.set_facecolor(_GRID); sep.axis("off")
 
         gs = gridspec.GridSpec(
-            2, 2, figure=self.fig,
-            top=0.94, bottom=0.06, hspace=0.46, wspace=0.30,
-            left=0.05, right=0.720,
+            3, 2, figure=self.fig,
+            top=0.94, bottom=0.06, hspace=0.52, wspace=0.30,
+            left=0.05, right=0.718,
+            height_ratios=[2, 2, 1],
         )
-        self.ax_raw  = self.fig.add_subplot(gs[0, 0])
-        self.ax_ref  = self.fig.add_subplot(gs[0, 1])
-        self.ax_dose = self.fig.add_subplot(gs[1, 0])
-        self.ax_cuml = self.fig.add_subplot(gs[1, 1])
+        # Row 0: inputs / temperature-derived
+        self.ax_temp = self.fig.add_subplot(gs[0, 0])   # input temperature
+        self.ax_ref  = self.fig.add_subplot(gs[0, 1])   # reference channel
+        # Row 1: sensor outputs
+        self.ax_raw  = self.fig.add_subplot(gs[1, 0])   # raw oscillator
+        self.ax_dose = self.fig.add_subplot(gs[1, 1])   # dose rate
+        # Row 2: integrated result
+        self.ax_cuml = self.fig.add_subplot(gs[2, :])   # cumulative dose
 
         for ax, title, ylabel in [
-            (self.ax_raw,  "Raw Frequency",                "Frequency (Hz)"),
+            (self.ax_temp, "Input Temperature",            "Temperature (°C)"),
             (self.ax_ref,  "Reference (Temperature-Only)", "Frequency (Hz)"),
+            (self.ax_raw,  "Raw Frequency",                "Frequency (Hz)"),
             (self.ax_dose, "Dose Rate (smoothed)",         "Dose rate (Gy/s)"),
             (self.ax_cuml, "Cumulative Dose",              "Cumulative dose (Gy)"),
         ]:
@@ -523,8 +313,8 @@ class Dashboard:
             ax.set_ylabel(ylabel, fontsize=8, color=_TEXT)
             ax.set_xlabel("Time (hours)", fontsize=8, color=_TEXT)
             ax.tick_params(colors=_TEXT, labelsize=7)
-            for spine in ax.spines.values():
-                spine.set_edgecolor(_GRID)
+            for sp in ax.spines.values():
+                sp.set_edgecolor(_GRID)
             ax.grid(True, color=_GRID, linewidth=0.5, alpha=0.8)
 
         self.lines_raw  : Dict[str, plt.Line2D] = {}
@@ -533,206 +323,258 @@ class Dashboard:
         self.lines_cuml : Dict[str, plt.Line2D] = {}
 
         for i, s in enumerate(self.sim.sensors):
-            color = _SENSOR_COLORS[i % len(_SENSOR_COLORS)]
-            ks = dict(linestyle="none", marker=".", markersize=2, color=color, label=s.label)
-            kl = dict(linewidth=1.0, color=color, label=s.label)
+            c  = _SENSOR_COLORS[i % len(_SENSOR_COLORS)]
+            ks = dict(linestyle="none", marker=".", markersize=2, color=c, label=s.label)
+            kl = dict(linewidth=1.0, color=c, label=s.label)
             self.lines_raw[s.name],  = self.ax_raw.plot([], [], **ks)
             self.lines_ref[s.name],  = self.ax_ref.plot([], [], **ks)
             self.lines_dose[s.name], = self.ax_dose.plot([], [], **kl)
             self.lines_cuml[s.name], = self.ax_cuml.plot([], [], **kl)
 
-        lkw = dict(fontsize=7, framealpha=0.3, loc="upper right",
+        self.line_temp, = self.ax_temp.plot([], [], linewidth=1.2,
+                                            color="#FFB74D", label="T input")
+
+        # Live readings annotation – upper-left of temperature subplot
+        self._live_ann = self.ax_temp.text(
+            0.01, 0.97, "",
+            transform=self.ax_temp.transAxes,
+            ha="left", va="top", fontsize=7.5,
+            color=_TEXT, linespacing=1.7,
+            bbox=dict(facecolor=_PANEL, alpha=0.75,
+                      edgecolor=_GRID, boxstyle="round,pad=0.35"),
+        )
+
+        lkw = dict(fontsize=7, framealpha=0.25, loc="upper right",
                    facecolor=_PANEL, labelcolor=_TEXT)
-        for ax in (self.ax_raw, self.ax_ref, self.ax_dose, self.ax_cuml):
+        for ax in (self.ax_temp, self.ax_ref, self.ax_raw, self.ax_dose, self.ax_cuml):
             ax.legend(**lkw)
 
-    # ── Side-panel helpers ───────────────────────────────────────────────────
+    # ── Panel helpers ──────────────────────────────────────────────────────────
 
-    def _ax(self, y_bottom: float, height: float) -> plt.Axes:
-        return self.fig.add_axes([_X, y_bottom, _W, height], facecolor=_PANEL)
+    def _ax(self, y: float, h: float) -> plt.Axes:
+        return self.fig.add_axes([_X, y, _W, h], facecolor=_PANEL)
 
-    def _text_c(self, y: float, text: str, color: str = _BLUE,
-                size: float = 8.0, weight: str = "bold") -> plt.Text:
-        """Centred text in the side panel (figure coordinates)."""
-        return self.fig.text(_XC, y, text, ha="center", va="center",
-                             fontsize=size, fontweight=weight, color=color,
+    def _txt_c(self, y: float, s: str, color: str = _BLUE,
+               size: float = 8.0, w: str = "bold") -> plt.Text:
+        return self.fig.text(_XC, y, s, ha="center", va="center",
+                             fontsize=size, fontweight=w, color=color,
                              transform=self.fig.transFigure)
 
-    def _text_l(self, y: float, text: str, color: str = _TEXT,
-                size: float = 7.5) -> plt.Text:
-        """Left-aligned label in the side panel."""
-        return self.fig.text(_X, y, text, ha="left", va="center",
+    def _txt_l(self, y: float, s: str, color: str = _TEXT,
+               size: float = 7.5) -> plt.Text:
+        return self.fig.text(_X, y, s, ha="left", va="center",
                              fontsize=size, color=color,
                              transform=self.fig.transFigure)
 
-    def _slider(self, ax: plt.Axes, vmin: float, vmax: float,
-                valinit: float, valstep=None) -> Slider:
-        kw: dict = dict(label="", valmin=vmin, valmax=vmax, valinit=valinit,
-                        color=_ACCENT, track_color=_TRACK)
-        if valstep is not None:
-            kw["valstep"] = valstep
+    def _slider(self, ax: plt.Axes, lo: float, hi: float,
+                init: float, step=None) -> Slider:
+        kw: dict = dict(label="", valmin=lo, valmax=hi, valinit=init,
+                        color="#1F6FEB", track_color=_GRID)
+        if step is not None:
+            kw["valstep"] = step
         sl = Slider(ax, **kw)
         sl.valtext.set_color("#4FC3F7"); sl.valtext.set_fontsize(7)
         return sl
 
-    def _button(self, ax: plt.Axes, label: str,
-                bg: str = "#21262D", hover: str = "#388BFD") -> Button:
-        btn = Button(ax, label, color=bg, hovercolor=hover)
-        btn.label.set_color(_TEXT); btn.label.set_fontsize(7.5)
-        return btn
+    def _btn(self, ax: plt.Axes, label: str,
+             bg: str = "#21262D", hover: str = "#388BFD") -> Button:
+        b = Button(ax, label, color=bg, hovercolor=hover)
+        b.label.set_color(_TEXT); b.label.set_fontsize(7.5)
+        return b
 
-    # ── Build the full side panel ─────────────────────────────────────────────
+    def _set_row_visible(self, ax: plt.Axes, txt: plt.Text, visible: bool) -> None:
+        ax.set_alpha(1.0 if visible else _DIM)
+        txt.set_alpha(1.0 if visible else _DIM)
 
-    def _build_side_panel(self) -> None:
+    def _set_rows_visible(self, rows, active: bool) -> None:
+        for ax, txt in rows:
+            self._set_row_visible(ax, txt, active)
+
+    # ── Build side panel ──────────────────────────────────────────────────────
+
+    def _build_panel(self) -> None:
         Y = _Y
-
-        # ── Title ────────────────────────────────────────────────────────────
-        self._text_c(Y["title"], "CONTROL PANEL", color="#E6EDF3", size=9)
-
-        # ── TIME WINDOW ──────────────────────────────────────────────────────
-        self._text_c(Y["tw_head"], "── TIME WINDOW ──")
-
-        self._ax_rolling = self._ax(Y["tw_btn"], _BH)
-        self.btn_rolling = self._button(self._ax_rolling, "Mode: Full History")
-        self.btn_rolling.on_clicked(self._toggle_rolling)
-
-        self._txt_win_lbl = self._text_l(Y["tw_win_lbl"], "Window width (min):",
-                                         color="#888", size=7)
-        self._ax_win = self._ax(Y["tw_win"], _SH)
-        self.sl_window = self._slider(self._ax_win, 1, 120, 30, valstep=1)
-        # Window slider only relevant when scrolling; dim it initially
-        self._ax_win.set_alpha(0.35)
-        self._txt_win_lbl.set_alpha(0.35)
-
-        # ── INPUT MODE ───────────────────────────────────────────────────────
-        self._text_c(Y["im_head"], "── INPUT MODE ──")
-
-        self._ax_mode = self._ax(Y["im_btn"], _BH)
-        self.btn_mode = self._button(self._ax_mode, "Mode: Manual  ⊙")
-        self.btn_mode.on_clicked(self._toggle_mode)
-
-        # Conditional section header (text changes on mode toggle)
-        self._txt_cond_head = self._text_c(Y["cond_head"], "── MANUAL CONTROLS ──")
-
-        # ── PROFILE sub-section ───────────────────────────────────────────────
-        radio_h   = 0.186
-        radio_names = [p.name for p in PROFILES]
-
-        self._ax_radio = self._ax(Y["pr_radio"], radio_h)
-        self._radio = RadioButtons(self._ax_radio, radio_names, activecolor=_BLUE)
-        for lbl in self._radio.labels:
-            lbl.set_fontsize(7.5); lbl.set_color(_TEXT)
-        self._radio.on_clicked(self._on_profile_select)
-
-        self._txt_period_lbl  = self._text_l(Y["pr_period_lbl"],  "Period scale ×\u00A0\u00A0(0.25→ fast,  4→ slow):")
-        self._ax_period  = self._ax(Y["pr_period"],  _SH)
-        self.sl_period   = self._slider(self._ax_period, 0.25, 4.0, 1.0)
-
-        self._txt_dscale_lbl  = self._text_l(Y["pr_dscale_lbl"], "Dose scale ×\u00A0\u00A0(amplify profile dose rate):")
-        self._ax_dscale  = self._ax(Y["pr_dscale"],  _SH)
-        self.sl_dscale   = self._slider(self._ax_dscale, 1, 10_000, 1_000)
-
-        self._txt_noise_lbl   = self._text_l(Y["pr_noise_lbl"],  "Noise level\u00A0\u00A0(0 = clean,  2 = high):")
-        self._ax_noise   = self._ax(Y["pr_noise"],   _SH)
-        self.sl_noise    = self._slider(self._ax_noise, 0.0, 2.0, 0.5)
-
-        self._profile_axes  = [self._ax_radio, self._ax_period,
-                                self._ax_dscale, self._ax_noise]
-        self._profile_texts = [self._txt_period_lbl, self._txt_dscale_lbl,
-                                self._txt_noise_lbl]
-
-        # ── MANUAL sub-section ────────────────────────────────────────────────
-        self._txt_dose_lbl = self._text_l(Y["man_dose_lbl"], "Dose Rate (Gy/s):")
-        self._ax_dose_sl   = self._ax(Y["man_dose"], _SH)
-        self.sl_dose       = self._slider(self._ax_dose_sl, 0.0, 5e-3,
-                                          self.sim.cfg.init_dose_rate, valstep=1e-6)
-
-        self._txt_temp_lbl = self._text_l(Y["man_temp_lbl"], "Temperature (°C):")
-        self._ax_temp_sl   = self._ax(Y["man_temp"], _SH)
-        self.sl_temp       = self._slider(self._ax_temp_sl, -10.0, 60.0,
-                                          self.sim.cfg.temp_ref_c, valstep=0.1)
-
-        self._manual_axes  = [self._ax_dose_sl, self._ax_temp_sl]
-        self._manual_texts = [self._txt_dose_lbl, self._txt_temp_lbl]
+        self._txt_c(Y["title"], "CONTROL PANEL", color="#E6EDF3", size=9)
 
         # ── SIMULATION ───────────────────────────────────────────────────────
-        self._text_c(Y["sim_head"], "── SIMULATION ──")
-        self._text_l(Y["sim_spd_lbl"], "Speed multiplier (×):")
-        self._ax_speed = self._ax(Y["sim_spd"], _SH)
-        self.sl_speed  = self._slider(self._ax_speed, 0.0, 500.0,
-                                       self.sim.cfg.sim_speed_init)
+        self._txt_c(Y["S_head"], "── SIMULATION ──")
 
-        ax_reset = self.fig.add_axes([_X + 0.03, Y["sim_reset"], _W - 0.06, _BH + 0.01],
-                                     facecolor=_PANEL)
-        self.btn_reset = Button(ax_reset, "RESET", color="#3D1A1A", hovercolor="#7A2525")
-        self.btn_reset.label.set_color(_RED)
+        self._txt_c(Y["S_spd_lbl"], "Speed  (×)", color=_TEXT, size=7.5, w="normal")
+        self._ax_spd = self._ax(Y["S_spd_sl"], _SH)
+        self.sl_spd  = self._slider(self._ax_spd, 0.0, 500.0, self.speed_init)
+
+        self._ax_roll = self._ax(Y["S_roll_btn"], _BH)
+        self.btn_roll = self._btn(self._ax_roll, "View: Full History")
+        self.btn_roll.on_clicked(self._toggle_roll)
+
+        ax_rst = self.fig.add_axes(
+            [_X + 0.035, Y["S_reset"], _W - 0.070, _BH + 0.010], facecolor=_PANEL)
+        self.btn_reset = Button(ax_rst, "RESET", color="#3D1A1A", hovercolor="#7A2525")
+        self.btn_reset.label.set_color("#FF7B7B")
         self.btn_reset.label.set_fontsize(8)
         self.btn_reset.label.set_fontweight("bold")
         self.btn_reset.on_clicked(self._on_reset)
 
-        # ── LIVE READINGS ─────────────────────────────────────────────────────
-        self._text_c(Y["info_head"], "── LIVE READINGS ──")
-        self._txt_info_t    = self._text_l(Y["info_t"],    "T:     —", color="#FFB74D")
-        self._txt_info_d    = self._text_l(Y["info_d"],    "Ḋ:     —", color="#AED581")
-        self._txt_info_c    = self._text_l(Y["info_c"],    "D:     —", color="#4FC3F7")
-        self._txt_info_mode = self._text_l(Y["info_mode"], "Mode: Manual",
-                                           color="#CE93D8", size=7)
+        # ── TEMPERATURE ──────────────────────────────────────────────────────
+        self._txt_c(Y["T_head"], "── TEMPERATURE ──")
 
-        # Initialise visibility
-        self._set_section_visible(profile=False)
+        self._ax_T_btn = self._ax(Y["T_mode_btn"], _BH)
+        self.btn_T = self._btn(self._ax_T_btn, "Constant  (Amplitude = 0)")
+        self.btn_T.on_clicked(self._toggle_T)
 
-    # ── Helper: toggle section visibility ────────────────────────────────────
+        self._txt_T_base = self._txt_l(Y["T_base_lbl"], "Base (°C):")
+        self._ax_T_base  = self._ax(Y["T_base_sl"], _SH)
+        self.sl_T_base   = self._slider(self._ax_T_base, -50.0, 120.0, 25.0, step=0.5)
 
-    def _set_section_visible(self, profile: bool) -> None:
-        for ax in self._profile_axes:
-            ax.set_visible(profile)
-        for txt in self._profile_texts:
-            txt.set_visible(profile)
-        for ax in self._manual_axes:
-            ax.set_visible(not profile)
-        for txt in self._manual_texts:
-            txt.set_visible(not profile)
+        self._txt_T_amp  = self._txt_l(Y["T_amp_lbl"], "Amplitude (°C):")
+        self._ax_T_amp   = self._ax(Y["T_amp_sl"], _SH)
+        self.sl_T_amp    = self._slider(self._ax_T_amp, 0.0, 100.0, 0.0, step=0.5)
 
-    # ── Callbacks ────────────────────────────────────────────────────────────
+        self._txt_T_per  = self._txt_l(Y["T_per_lbl"], "Period (min):")
+        self._ax_T_per   = self._ax(Y["T_per_sl"], _SH)
+        self.sl_T_per    = self._slider(self._ax_T_per, 1.0, 120.0, 30.0, step=1.0)
 
-    def _toggle_rolling(self, _) -> None:
-        self._rolling_mode = not self._rolling_mode
-        if self._rolling_mode:
-            self.btn_rolling.label.set_text("Mode: Scrolling  ↔")
-            self._ax_win.set_alpha(1.0)
-            self._txt_win_lbl.set_alpha(1.0)
-        else:
-            self.btn_rolling.label.set_text("Mode: Full History")
-            self._ax_win.set_alpha(0.35)
-            self._txt_win_lbl.set_alpha(0.35)
+        self._txt_T_nse  = self._txt_l(Y["T_nse_lbl"], "Noise σ (°C):")
+        self._ax_T_nse   = self._ax(Y["T_nse_sl"], _SH)
+        self.sl_T_nse    = self._slider(self._ax_T_nse, 0.0, 20.0, 0.0, step=0.5)
+
+        self._T_sinus_rows = [(self._ax_T_amp, self._txt_T_amp),
+                              (self._ax_T_per, self._txt_T_per)]
+        self._set_rows_visible(self._T_sinus_rows, active=False)
+
+        # ── DOSE RATE ────────────────────────────────────────────────────────
+        self._txt_c(Y["D_head"], "── DOSE RATE ──")
+
+        self._ax_D_btn = self._ax(Y["D_mode_btn"], _BH)
+        self.btn_D = self._btn(self._ax_D_btn, "Constant  (Amplitude = 0)")
+        self.btn_D.on_clicked(self._toggle_D)
+
+        self._txt_D_base = self._txt_l(Y["D_base_lbl"], "Base (Gy/s):")
+        self._ax_D_base  = self._ax(Y["D_base_sl"], _SH)
+        self.sl_D_base   = self._slider(self._ax_D_base, 0.0, 1e-3, 1e-5, step=1e-7)
+
+        self._txt_D_amp  = self._txt_l(Y["D_amp_lbl"], "Amplitude (Gy/s):")
+        self._ax_D_amp   = self._ax(Y["D_amp_sl"], _SH)
+        self.sl_D_amp    = self._slider(self._ax_D_amp, 0.0, 1e-3, 0.0, step=1e-7)
+
+        self._txt_D_per  = self._txt_l(Y["D_per_lbl"], "Period (min):")
+        self._ax_D_per   = self._ax(Y["D_per_sl"], _SH)
+        self.sl_D_per    = self._slider(self._ax_D_per, 1.0, 120.0, 30.0, step=1.0)
+
+        self._txt_D_nse  = self._txt_l(Y["D_nse_lbl"], "Noise σ (fraction):")
+        self._ax_D_nse   = self._ax(Y["D_nse_sl"], _SH)
+        self.sl_D_nse    = self._slider(self._ax_D_nse, 0.0, 1.0, 0.0, step=0.01)
+
+        self._D_sinus_rows = [(self._ax_D_amp, self._txt_D_amp),
+                              (self._ax_D_per, self._txt_D_per)]
+        self._set_rows_visible(self._D_sinus_rows, active=False)
+
+        # ── SENSOR PARAMS ────────────────────────────────────────────────────
+        self._txt_c(Y["P_head"], "── SENSOR PARAMS ──")
+
+        # Four sensor selector buttons in a single row
+        btn_w = _W / 4
+        self._sel_axes: List[plt.Axes]  = []
+        self._sel_btns: List[Button]    = []
+        for i, s in enumerate(self.sim.sensors):
+            ax_s = self.fig.add_axes(
+                [_X + i * btn_w, Y["P_sel"], btn_w, _BH * 0.85], facecolor=_PANEL)
+            bg  = "#1F6FEB" if i == 0 else "#21262D"
+            btn = Button(ax_s, s.name, color=bg, hovercolor="#388BFD")
+            btn.label.set_color(_TEXT); btn.label.set_fontsize(7.5)
+            idx = i   # capture for closure
+            btn.on_clicked(lambda _, j=idx: self._on_sel_sensor(j))
+            self._sel_axes.append(ax_s)
+            self._sel_btns.append(btn)
+
+        self._txt_l(Y["P_sens_lbl"], "Sensitivity (Hz/Gy):")
+        self._ax_P_sens = self._ax(Y["P_sens_sl"], _SH)
+        self.sl_P_sens  = self._slider(self._ax_P_sens, 10_000, 200_000,
+                                       self.sim.sensors[0].sensitivity, step=1_000)
+        self.sl_P_sens.on_changed(self._on_sens_changed)
+
+        self._txt_l(Y["P_noise_lbl"], "Meas. noise σ (Hz):")
+        self._ax_P_noise = self._ax(Y["P_noise_sl"], _SH)
+        self.sl_P_noise  = self._slider(self._ax_P_noise, 0, 600,
+                                         self.sim.cfg.noise_std, step=10)
+
+        # ── ARTIFACTS ────────────────────────────────────────────────────────
+        self._txt_c(Y["A_head"], "── ARTIFACTS ──")
+
+        self._ax_A_see = self._ax(Y["A_see_btn"], _BH)
+        self.btn_A_see = self._btn(self._ax_A_see, "SEE Events:  OFF")
+        self.btn_A_see.on_clicked(self._toggle_SEE)
+
+        # SEE rate slider (no label – button + valtext are self-explanatory)
+        self._ax_A_seer = self._ax(Y["A_seer_sl"], _SH)
+        self.sl_A_seer  = self._slider(self._ax_A_seer, 0.0, 20.0, 2.0, step=0.5)
+        self._ax_A_seer.set_alpha(_DIM)
+
+        self._ax_A_rdout = self._ax(Y["A_rdout_btn"], _BH)
+        self.btn_A_rdout = self._btn(self._ax_A_rdout, "Readout Errors:  OFF")
+        self.btn_A_rdout.on_clicked(self._toggle_glitch)
+
+        # Readout severity slider (no label)
+        self._ax_A_sev = self._ax(Y["A_sev_sl"], _SH)
+        self.sl_A_sev  = self._slider(self._ax_A_sev, 0.0, 1.0, 0.05, step=0.01)
+        self._ax_A_sev.set_alpha(_DIM)
+
+    # ── Toggle helpers ────────────────────────────────────────────────────────
+
+    def _toggle_T(self, _) -> None:
+        self._T_sinus = not self._T_sinus
+        active = self._T_sinus
+        self.btn_T.label.set_text("Sinusoidal  ∿" if active else "Constant  (Amplitude = 0)")
+        self._set_rows_visible(self._T_sinus_rows, active)
         self.fig.canvas.draw_idle()
 
-    def _toggle_mode(self, _) -> None:
-        self._profile_mode = not self._profile_mode
-        if self._profile_mode:
-            self.btn_mode.label.set_text("Mode: Profile  ◈")
-            self._txt_cond_head.set_text(
-                f"── {self._active_profile.name.upper()} ──"
-            )
-            self._set_section_visible(profile=True)
-        else:
-            self.btn_mode.label.set_text("Mode: Manual  ⊙")
-            self._txt_cond_head.set_text("── MANUAL CONTROLS ──")
-            # Sync manual sliders to last profile values so there is no jump
-            self.sl_temp.set_val(np.clip(self._last_temp, -10, 60))
-            self.sl_dose.set_val(np.clip(self._last_dose, 0, 5e-3))
-            self._set_section_visible(profile=False)
+    def _toggle_D(self, _) -> None:
+        self._D_sinus = not self._D_sinus
+        active = self._D_sinus
+        self.btn_D.label.set_text("Sinusoidal  ∿" if active else "Constant  (Amplitude = 0)")
+        self._set_rows_visible(self._D_sinus_rows, active)
         self.fig.canvas.draw_idle()
 
-    def _on_profile_select(self, label: str) -> None:
-        self._active_profile = PROFILE_MAP[label]
-        self._txt_cond_head.set_text(f"── {label.upper()} ──")
+    def _toggle_roll(self, _) -> None:
+        self._rolling = not self._rolling
+        self.btn_roll.label.set_text(
+            "View: Scrolling  ↔  (30 min)" if self._rolling else "View: Full History")
         self.fig.canvas.draw_idle()
+
+    def _toggle_SEE(self, _) -> None:
+        self._SEE_on = not self._SEE_on
+        self.btn_A_see.label.set_text(
+            "SEE Events:  ON  ⚡" if self._SEE_on else "SEE Events:  OFF")
+        self._ax_A_seer.set_alpha(1.0 if self._SEE_on else _DIM)
+        self.fig.canvas.draw_idle()
+
+    def _toggle_glitch(self, _) -> None:
+        self._glitch_on = not self._glitch_on
+        self.btn_A_rdout.label.set_text(
+            "Readout Errors:  ON  ✗" if self._glitch_on else "Readout Errors:  OFF")
+        self._ax_A_sev.set_alpha(1.0 if self._glitch_on else _DIM)
+        self.fig.canvas.draw_idle()
+
+    def _on_sel_sensor(self, idx: int) -> None:
+        self._sel_idx = idx
+        # Update slider to show this sensor's current sensitivity
+        self.sl_P_sens.set_val(self._sens_vals[self.sim.sensors[idx].name])
+        # Highlight selected button
+        for i, ax_s in enumerate(self._sel_axes):
+            ax_s.set_facecolor("#1F6FEB" if i == idx else "#21262D")
+        self.fig.canvas.draw_idle()
+
+    def _on_sens_changed(self, val: float) -> None:
+        name = self.sim.sensors[self._sel_idx].name
+        self._sens_vals[name] = val
 
     def _on_reset(self, _) -> None:
         self.sim.reset()
-        self.sim_time = 0.0
+        self.sim_time      = 0.0
         self.current_index = 0
+        self.temp_hist[:]  = np.nan
+        self.line_temp.set_xdata([])
+        self.line_temp.set_ydata([])
         for name in (s.name for s in self.sim.sensors):
             for store in (self.lines_raw, self.lines_ref,
                           self.lines_dose, self.lines_cuml):
@@ -740,11 +582,28 @@ class Dashboard:
                 store[name].set_ydata([])
         self.fig.canvas.draw_idle()
 
-    # ── Rendering ────────────────────────────────────────────────────────────
+    # ── Signal readers ────────────────────────────────────────────────────────
+
+    def _read_temperature(self, t: float) -> float:
+        amp   = self.sl_T_amp.val if self._T_sinus else 0.0
+        per   = max(self.sl_T_per.val, 0.1)
+        trend = self.sl_T_base.val + amp * np.sin(2 * np.pi * t / (per * 60.0))
+        return trend + np.random.normal(0, self.sl_T_nse.val)
+
+    def _read_dose(self, t: float) -> float:
+        amp   = self.sl_D_amp.val if self._D_sinus else 0.0
+        per   = max(self.sl_D_per.val, 0.1)
+        nse   = self.sl_D_nse.val
+        trend = max(0.0, self.sl_D_base.val + amp * np.sin(2 * np.pi * t / (per * 60.0)))
+        if nse > 0:
+            trend *= max(0.0, 1.0 + np.random.normal(0, nse))
+        return trend
+
+    # ── Render ────────────────────────────────────────────────────────────────
 
     def _refresh(self, idx: int) -> None:
-        if self._rolling_mode:
-            win = max(1, int(self.sl_window.val * 60 / self.sim.cfg.dt))
+        if self._rolling:
+            win   = max(1, int(30 * 60 / self.sim.cfg.dt))   # fixed 30-min window
             start = max(0, idx - win)
         else:
             start = 0
@@ -761,21 +620,26 @@ class Dashboard:
             self.lines_cuml[n].set_xdata(x)
             self.lines_cuml[n].set_ydata(self.sim.cuml_data[n][start:idx])
 
-        for ax in (self.ax_raw, self.ax_ref, self.ax_dose, self.ax_cuml):
-            ax.relim()
-            ax.autoscale_view()
+        self.line_temp.set_xdata(x)
+        self.line_temp.set_ydata(self.temp_hist[start:idx])
 
-        # Update live-readings panel
-        self._txt_info_t.set_text(f"T:     {self._last_temp:+.1f} °C")
-        self._txt_info_d.set_text(f"Ḋ:     {self._last_dose:.3e} Gy/s")
-        avg_cuml = np.nanmean([
+        for ax in (self.ax_temp, self.ax_ref, self.ax_raw, self.ax_dose, self.ax_cuml):
+            ax.relim(); ax.autoscale_view()
+
+        # Live readings annotation
+        avg = np.nanmean([
             self.sim.cuml_data[s.name][idx - 1] if idx > 0 else 0.0
             for s in self.sim.sensors
         ])
-        self._txt_info_c.set_text(f"D:     {avg_cuml:.3e} Gy")
-        mode_str = (f"Profile: {self._active_profile.name}"
-                    if self._profile_mode else "Mode: Manual")
-        self._txt_info_mode.set_text(mode_str)
+        flags = ""
+        if self._SEE_on:    flags += "  SEE"
+        if self._glitch_on: flags += "  GLITCH"
+        self._live_ann.set_text(
+            f"T :  {self._last_T:+.1f} °C\n"
+            f"Ḋ :  {self._last_D:.3e} Gy/s\n"
+            f"D :  {avg:.3e} Gy\n"
+            f"t  :  {self.sim_time / 3600:.2f} h{flags}"
+        )
 
         self.fig.canvas.draw_idle()
 
@@ -786,27 +650,31 @@ class Dashboard:
         cfg = self.sim.cfg
 
         while plt.fignum_exists(self.fig.number):
-            speed = self.sl_speed.val
+            # Push runtime parameters into simulator each frame
+            for name, val in self._sens_vals.items():
+                self.sim.sensitivities[name] = val
+            self.sim.noise_std      = self.sl_P_noise.val
+            self.sim.see_enabled    = self._SEE_on
+            self.sim.see_rate_hr    = self.sl_A_seer.val
+            self.sim.glitch_enabled = self._glitch_on
+            self.sim.glitch_rate    = self.sl_A_sev.val
 
+            speed = self.sl_spd.val
             if speed > 0:
-                self.sim_time = min(self.sim_time + cfg.dt * speed, self.sim.time[-1])
+                self.sim_time = min(
+                    self.sim_time + cfg.dt * speed, self.sim.time[-1]
+                )
 
-            target = max(0, min(int(self.sim_time / cfg.dt), len(self.sim.time) - 1))
-
-            # Advance simulation – compute conditions PER STEP for full accuracy
-            ps    = self.sl_period.val  if self._profile_mode else 1.0
-            nm    = self.sl_noise.val   if self._profile_mode else 0.0
-            dscl  = self.sl_dscale.val  if self._profile_mode else 1.0
+            target = max(0, min(
+                int(self.sim_time / cfg.dt), len(self.sim.time) - 1
+            ))
 
             while self.current_index <= target:
                 t_s = self.sim.time[self.current_index]
-                if self._profile_mode:
-                    self._last_temp = self._active_profile.temperature(t_s, ps, nm)
-                    self._last_dose = self._active_profile.dose_rate(t_s, ps, nm) * dscl
-                else:
-                    self._last_dose = self.sl_dose.val
-                    self._last_temp = self.sl_temp.val
-                self.sim.step(self._last_dose, self._last_temp, self.current_index)
+                self._last_T = self._read_temperature(t_s)
+                self._last_D = self._read_dose(t_s)
+                self.temp_hist[self.current_index] = self._last_T
+                self.sim.step(self._last_D, self._last_T, self.current_index)
                 self.current_index += 1
 
             self._refresh(target + 1)
