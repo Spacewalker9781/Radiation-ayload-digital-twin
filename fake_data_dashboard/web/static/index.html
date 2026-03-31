@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dosimeter Web Dashboard</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <main class="layout">
+    <header class="hero">
+      <h1>Floating Gate Dosimeter</h1>
+      <p>Web dashboard backed by the existing Python simulation engine.</p>
+    </header>
+
+    <section class="controls" aria-label="simulation-controls">
+      <label for="duration">Duration (seconds)</label>
+      <input id="duration" type="number" min="10" max="86400" step="10" value="1800">
+
+      <button id="start-btn" type="button">Start</button>
+      <button id="refresh-btn" type="button">Refresh</button>
+      <button id="stop-btn" type="button">Stop</button>
+      <button id="reset-btn" type="button">Reset</button>
+
+      <div class="status-wrap">
+        <span class="status-title">State</span>
+        <span id="control-state" class="pill">Unknown</span>
+      </div>
+    </section>
+
+    <section class="grid" aria-label="charts">
+      <article class="card"><h2>Reference</h2><canvas id="reference-chart"></canvas></article>
+      <article class="card"><h2>Raw</h2><canvas id="raw-chart"></canvas></article>
+      <article class="card"><h2>Smoothed Dose</h2><canvas id="dose-chart"></canvas></article>
+      <article class="card"><h2>Temperature</h2><canvas id="temperature-chart"></canvas></article>
+    </section>
+
+    <p id="error-text" class="error" role="status" aria-live="polite"></p>
+  </main>
+</body>
+</html>
