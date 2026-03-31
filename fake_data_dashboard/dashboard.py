@@ -19,6 +19,8 @@ from .simulation.profiles import ProfileEngine
 class Dashboard:
     """Main UI controller for simulator configuration, execution, and plotting."""
 
+    SETTINGS_SHARED_SECTION = "shared"
+
     def __init__(self, sim: DosimeterSimulator) -> None:
         self.sim = sim
         self.state = DashboardState()
@@ -36,6 +38,14 @@ class Dashboard:
         self.graph_texts: list[plt.Text] = []
         self.settings_axes: list[plt.Axes] = []
         self.settings_texts: list[plt.Text] = []
+        self.settings_axis_sections: Dict[plt.Axes, str] = {}
+        self.settings_text_sections: Dict[plt.Text, str] = {}
+        self.settings_row_visible: Dict[plt.Axes, bool] = {}
+        self.settings_row_labels: Dict[plt.Axes, plt.Text] = {}
+        self.settings_row_sections: Dict[plt.Axes, str] = {}
+        self.settings_tab_axes: Dict[str, plt.Axes] = {}
+        self.settings_tab_buttons: Dict[str, Button] = {}
+        self.settings_active_section = "core"
 
         self.lines_ref: Dict[str, plt.Line2D] = {}
         self.lines_raw: Dict[str, plt.Line2D] = {}
@@ -59,12 +69,12 @@ class Dashboard:
         self.fig = plt.figure(figsize=(19.0, 10.8))
         self.fig.patch.set_facecolor(BG)
         self.fig.text(
-            0.985,
+            0.965,
             0.985,
             "Floating Gate Dosimeter · Digital Twin",
             ha="right",
             va="top",
-            fontsize=13,
+            fontsize=12,
             fontweight="bold",
             color="#E6EDF3",
         )
@@ -73,7 +83,7 @@ class Dashboard:
         ax.set_facecolor(PANEL)
         for s in ax.spines.values():
             s.set_edgecolor(GRID)
-        ax.tick_params(colors=TEXT, labelsize=7)
+        ax.tick_params(colors=TEXT, labelsize=7.5)
         if grid:
             ax.grid(True, color=GRID, linewidth=0.5, alpha=0.8)
 
@@ -81,12 +91,14 @@ class Dashboard:
         self.graph_axes.append(ax)
         return ax
 
-    def _register_settings_axis(self, ax: plt.Axes) -> plt.Axes:
+    def _register_settings_axis(self, ax: plt.Axes, section: str = "core") -> plt.Axes:
         self.settings_axes.append(ax)
+        self.settings_axis_sections[ax] = section
         return ax
 
-    def _register_settings_text(self, text: plt.Text) -> plt.Text:
+    def _register_settings_text(self, text: plt.Text, section: str = "core") -> plt.Text:
         self.settings_texts.append(text)
+        self.settings_text_sections[text] = section
         return text
 
     def _slider(self, ax: plt.Axes, lo: float, hi: float, init: float, step: float | None = None) -> Slider:
@@ -124,7 +136,7 @@ class Dashboard:
                 c.set_linewidth(1.0)
         rb.ax.tick_params(left=False, labelleft=False, bottom=False, labelbottom=False)
 
-    def _settings_heading(self, x: float, y: float, text: str) -> None:
+    def _settings_heading(self, x: float, y: float, text: str, section: str = "core") -> None:
         t = self.fig.text(
             x,
             y,
@@ -136,9 +148,9 @@ class Dashboard:
             fontweight="bold",
             color=BLUE,
         )
-        self._register_settings_text(t)
+        self._register_settings_text(t, section)
 
-    def _settings_label(self, x: float, y: float, text: str, size: float = 7.2) -> plt.Text:
+    def _settings_label(self, x: float, y: float, text: str, size: float = 7.4, section: str = "core") -> plt.Text:
         t = self.fig.text(
             x,
             y,
@@ -149,7 +161,7 @@ class Dashboard:
             fontsize=size,
             color=TEXT,
         )
-        return self._register_settings_text(t)
+        return self._register_settings_text(t, section)
 
     def _settings_slider_row(
         self,
@@ -161,19 +173,83 @@ class Dashboard:
         hi: float,
         init: float,
         step: float | None = None,
+        section: str = "core",
     ) -> SliderRow:
-        lbl = self._settings_label(x, y + 0.021, label)
-        ax = self._register_settings_axis(self.fig.add_axes([x, y, w, 0.018], facecolor=PANEL))
+        slider_h = 0.022
+        label_offset = 0.026
+        lbl = self._settings_label(x, y + label_offset, label, section=section)
+        ax = self._register_settings_axis(self.fig.add_axes([x, y, w, slider_h], facecolor=PANEL), section=section)
         sl = self._slider(ax, lo, hi, init, step)
-        return SliderRow(lbl, ax, sl)
+        row = SliderRow(lbl, ax, sl)
+        self.settings_row_visible[ax] = True
+        self.settings_row_labels[ax] = lbl
+        self.settings_row_sections[ax] = section
+        return row
+
+    def _settings_columns(self) -> tuple[float, float, float, float]:
+        left = 0.182
+        right = 0.939
+        gap = 0.026
+        width = (right - left - 2 * gap) / 3.0
+        c1_x = left
+        c2_x = c1_x + width + gap
+        c3_x = c2_x + width + gap
+        return c1_x, c2_x, c3_x, width
 
     def _set_row_visible(self, row: SliderRow, visible: bool) -> None:
-        row.axis.set_visible(visible)
-        row.label.set_visible(visible)
+        self.settings_row_visible[row.axis] = visible
+        self._sync_settings_visibility()
 
     def _set_row_alpha(self, row: SliderRow, enabled: bool) -> None:
         row.axis.set_alpha(1.0 if enabled else DIM)
         row.label.set_alpha(1.0 if enabled else DIM)
+
+    def _is_settings_section_visible(self, section: str) -> bool:
+        if self.state.active_panel != "settings":
+            return False
+        return section == self.SETTINGS_SHARED_SECTION or section == self.settings_active_section
+
+    def _sync_settings_visibility(self) -> None:
+        for ax in self.settings_axes:
+            section = self.settings_axis_sections.get(ax, "core")
+            ax.set_visible(self._is_settings_section_visible(section))
+
+        for txt in self.settings_texts:
+            section = self.settings_text_sections.get(txt, "core")
+            txt.set_visible(self._is_settings_section_visible(section))
+
+        for axis, base_visible in self.settings_row_visible.items():
+            section = self.settings_row_sections.get(axis, "core")
+            visible = self._is_settings_section_visible(section) and base_visible
+            axis.set_visible(visible)
+            label = self.settings_row_labels.get(axis)
+            if label is not None:
+                label.set_visible(visible)
+
+    def _add_settings_tab(self, x: float, y: float, w: float, h: float, section: str, label: str) -> None:
+        ax = self._register_settings_axis(self.fig.add_axes([x, y, w, h], facecolor="#21262D"), section=self.SETTINGS_SHARED_SECTION)
+        btn = self._button(ax, label)
+        btn.label.set_fontsize(8.3)
+        btn.on_clicked(lambda _, sec=section: self._set_settings_section(sec))
+        self.settings_tab_axes[section] = ax
+        self.settings_tab_buttons[section] = btn
+
+    def _set_settings_section(self, section: str) -> None:
+        if section == self.settings_active_section:
+            return
+        self.settings_active_section = section
+        self._update_settings_tabs()
+        self._sync_settings_visibility()
+        self.fig.canvas.draw_idle()
+
+    def _update_settings_tabs(self) -> None:
+        for section, ax in self.settings_tab_axes.items():
+            active = section == self.settings_active_section
+            btn = self.settings_tab_buttons[section]
+            ax.set_facecolor(BLUE if active else "#21262D")
+            btn.color = BLUE if active else "#21262D"
+            btn.label.set_color("#FFFFFF" if active else TEXT)
+            btn.label.set_fontweight("bold" if active else "normal")
 
     def _build_sidebar(self) -> None:
         side = self.fig.add_axes([0.02, 0.05, 0.13, 0.90], facecolor=PANEL)
@@ -206,19 +282,26 @@ class Dashboard:
         self.btn_nav_settings.label.set_fontweight("bold" if not graph_active else "normal")
 
     def _build_graph_panel(self) -> None:
-        self.ax_legend = self._register_graph_axis(self.fig.add_axes([0.18, 0.88, 0.62, 0.07], facecolor=PANEL))
+        graph_left, graph_right = 0.18, 0.945
+        header_y, header_h = 0.855, 0.095
+        header_gap = 0.014
+        palette_w = 0.165
+        legend_w = (graph_right - graph_left) - palette_w - header_gap
+
+        self.ax_legend = self._register_graph_axis(self.fig.add_axes([graph_left, header_y, legend_w, header_h], facecolor=PANEL))
         self._panel_style(self.ax_legend)
         self.ax_legend.set_xticks([])
         self.ax_legend.set_yticks([])
 
-        self.ax_palette = self._register_graph_axis(self.fig.add_axes([0.82, 0.88, 0.15, 0.07], facecolor=PANEL))
+        palette_x = graph_left + legend_w + header_gap
+        self.ax_palette = self._register_graph_axis(self.fig.add_axes([palette_x, header_y, palette_w, header_h], facecolor=PANEL))
         self._panel_style(self.ax_palette)
-        self.ax_palette.set_title("Colors", fontsize=8, color=TEXT, pad=2)
+        self.ax_palette.set_title("Palette", fontsize=8, color=TEXT, pad=2)
         self.rb_palette = RadioButtons(self.ax_palette, ("Default", "Colorblind-safe", "High-contrast"), active=0)
         self._configure_radio(self.rb_palette)
         self.rb_palette.on_clicked(self._on_palette_changed)
 
-        gs = self.fig.add_gridspec(2, 2, left=0.18, right=0.97, top=0.86, bottom=0.45, hspace=0.24, wspace=0.20)
+        gs = self.fig.add_gridspec(2, 2, left=graph_left, right=graph_right, top=0.815, bottom=0.43, hspace=0.36, wspace=0.26)
         self.ax_ref = self._register_graph_axis(self.fig.add_subplot(gs[0, 0]))
         self.ax_raw = self._register_graph_axis(self.fig.add_subplot(gs[0, 1], sharex=self.ax_ref))
         self.ax_dose = self._register_graph_axis(self.fig.add_subplot(gs[1, 0], sharex=self.ax_ref))
@@ -228,6 +311,8 @@ class Dashboard:
         self._style_plot(self.ax_raw, "Raw Oscillator Frequency", "Frequency (Hz)", False)
         self._style_plot(self.ax_dose, "Dose Rate (Smoothed)", "Dose rate (Gy/s)", True)
         self._style_plot(self.ax_temp, "Input Temperature", "Temperature (°C)", True)
+        self.ax_ref.tick_params(axis="x", labelbottom=False)
+        self.ax_raw.tick_params(axis="x", labelbottom=False)
         apply_dose_axis_formatter(self.ax_dose)
 
         for i, sensor in enumerate(self.sim.sensors):
@@ -238,7 +323,7 @@ class Dashboard:
 
         self.line_temp, = self.ax_temp.plot([], [], linewidth=1.2, color=self._temperature_color())
 
-        self.ax_status = self._register_graph_axis(self.fig.add_axes([0.18, 0.08, 0.79, 0.31], facecolor=PANEL))
+        self.ax_status = self._register_graph_axis(self.fig.add_axes([graph_left, 0.08, graph_right - graph_left, 0.30], facecolor=PANEL))
         self._panel_style(self.ax_status)
         self.ax_status.set_xticks([])
         self.ax_status.set_yticks([])
@@ -275,128 +360,144 @@ class Dashboard:
         self._panel_style(self.ax_legend)
         self.ax_legend.set_xticks([])
         self.ax_legend.set_yticks([])
-        self.ax_legend.text(0.015, 0.72, "Legend", transform=self.ax_legend.transAxes, ha="left", va="center", fontsize=8, color=BLUE, fontweight="bold")
+        self.ax_legend.text(0.015, 0.74, "Legend", transform=self.ax_legend.transAxes, ha="left", va="center", fontsize=8, color=BLUE, fontweight="bold")
 
+        sensor_count = max(1, len(self.sim.sensors))
         x = 0.015
-        y = 0.32
+        y = 0.34
+        max_sensor_width = 0.68
+        step = min(0.17, max_sensor_width / sensor_count)
         for i, sensor in enumerate(self.sim.sensors):
             self.ax_legend.text(x, y, "■", transform=self.ax_legend.transAxes, ha="left", va="center", fontsize=11, color=self._sensor_color(i))
-            self.ax_legend.text(x + 0.022, y, sensor.name, transform=self.ax_legend.transAxes, ha="left", va="center", fontsize=8, color=TEXT)
-            x += 0.12
+            self.ax_legend.text(x + 0.021, y, sensor.name, transform=self.ax_legend.transAxes, ha="left", va="center", fontsize=7.6, color=TEXT)
+            x += step
 
-        self.ax_legend.text(x + 0.02, y, "■", transform=self.ax_legend.transAxes, ha="left", va="center", fontsize=11, color=self._temperature_color())
-        self.ax_legend.text(x + 0.042, y, "Temperature", transform=self.ax_legend.transAxes, ha="left", va="center", fontsize=8, color=TEXT)
-        self.ax_legend.text(0.98, 0.72, f"Palette: {self.state.palette}", transform=self.ax_legend.transAxes, ha="right", va="center", fontsize=7, color="#8B949E")
+        temp_x = min(0.76, x + 0.01)
+        self.ax_legend.text(temp_x, y, "■", transform=self.ax_legend.transAxes, ha="left", va="center", fontsize=11, color=self._temperature_color())
+        self.ax_legend.text(temp_x + 0.022, y, "Temperature", transform=self.ax_legend.transAxes, ha="left", va="center", fontsize=7.8, color=TEXT)
+        self.ax_legend.text(0.985, 0.74, f"Palette: {self.state.palette}", transform=self.ax_legend.transAxes, ha="right", va="center", fontsize=7.2, color="#8B949E")
 
     def _build_settings_panel(self) -> None:
-        c1_x, c2_x, c3_x, cw = 0.182, 0.443, 0.704, 0.235
+        c1_x, c2_x, c3_x, cw = self._settings_columns()
 
-        self._settings_heading(c1_x, 0.93, "SETTINGS")
+        self._settings_heading(c1_x, 0.94, "SETTINGS", section=self.SETTINGS_SHARED_SECTION)
 
-        self._settings_heading(c1_x, 0.90, "Simulation")
-        self.row_speed = self._settings_slider_row(c1_x, 0.84, cw, "Speed (×)", 0.0, 500.0, 50.0)
+        tab_y = 0.892
+        tab_h = 0.037
+        tab_w = (cw * 3.0 + 0.052 - 3 * 0.012) / 4.0
+        tab_x0 = c1_x
+        self._add_settings_tab(tab_x0 + 0 * (tab_w + 0.012), tab_y, tab_w, tab_h, "core", "Core")
+        self._add_settings_tab(tab_x0 + 1 * (tab_w + 0.012), tab_y, tab_w, tab_h, "temperature", "Temperature")
+        self._add_settings_tab(tab_x0 + 2 * (tab_w + 0.012), tab_y, tab_w, tab_h, "dose", "Dose")
+        self._add_settings_tab(tab_x0 + 3 * (tab_w + 0.012), tab_y, tab_w, tab_h, "artifacts", "Artifacts")
+        self._update_settings_tabs()
 
-        ax_view = self._register_settings_axis(self.fig.add_axes([c1_x, 0.793, cw, 0.032], facecolor=PANEL))
+        self._settings_heading(c1_x, 0.85, "Simulation", section="core")
+        self.row_speed = self._settings_slider_row(c1_x, 0.796, cw, "Speed (×)", 0.0, 500.0, 50.0, section="core")
+
+        ax_view = self._register_settings_axis(self.fig.add_axes([c1_x, 0.748, cw, 0.036], facecolor=PANEL), section="core")
         self.btn_view = self._button(ax_view, "View: Full History")
         self.btn_view.on_clicked(self._toggle_view)
 
-        ax_reset = self._register_settings_axis(self.fig.add_axes([c1_x + 0.03, 0.748, cw - 0.06, 0.036], facecolor=PANEL))
+        ax_reset = self._register_settings_axis(self.fig.add_axes([c1_x + 0.03, 0.698, cw - 0.06, 0.038], facecolor=PANEL), section="core")
         self.btn_reset = Button(ax_reset, "RESET", color="#3D1A1A", hovercolor="#7A2525")
         self.btn_reset.label.set_color("#FF7B7B")
         self.btn_reset.label.set_fontsize(8)
         self.btn_reset.label.set_fontweight("bold")
         self.btn_reset.on_clicked(self._on_reset)
 
-        self._settings_heading(c1_x, 0.71, "Sensor Parameters")
-        self._settings_label(c1_x + 0.075, 0.688, "Radiation (Hz/Gy)", size=6.8)
-        self._settings_label(c1_x + 0.165, 0.688, "Temperature gain", size=6.8)
+        self._settings_heading(c1_x, 0.665, "Sensor Parameters", section="core")
+        self._settings_label(c1_x + 0.075, 0.642, "Radiation (Hz/Gy)", size=6.9, section="core")
+        self._settings_label(c1_x + 0.165, 0.642, "Temperature gain", size=6.9, section="core")
 
         for idx, sensor in enumerate(self.sim.sensors):
-            y = 0.651 - idx * 0.057
-            self._settings_label(c1_x, y + 0.009, sensor.name, size=7.5)
+            y = 0.603 - idx * 0.058
+            self._settings_label(c1_x, y + 0.010, sensor.name, size=7.6, section="core")
 
-            ax_rad = self._register_settings_axis(self.fig.add_axes([c1_x + 0.075, y, 0.075, 0.016], facecolor=PANEL))
-            ax_tmp = self._register_settings_axis(self.fig.add_axes([c1_x + 0.165, y, 0.075, 0.016], facecolor=PANEL))
+            ax_rad = self._register_settings_axis(self.fig.add_axes([c1_x + 0.075, y, 0.075, 0.017], facecolor=PANEL), section="core")
+            ax_tmp = self._register_settings_axis(self.fig.add_axes([c1_x + 0.165, y, 0.075, 0.017], facecolor=PANEL), section="core")
 
             self.rad_sliders[sensor.name] = self._slider(ax_rad, 10_000.0, 220_000.0, sensor.radiation_sensitivity, 1_000.0)
             self.temp_gain_sliders[sensor.name] = self._slider(ax_tmp, 0.50, 2.50, sensor.temperature_sensitivity, 0.01)
 
-        self.row_noise = self._settings_slider_row(c1_x, 0.41, cw, "Global measurement noise σ (Hz)", 0.0, 600.0, self.sim.cfg.noise_std, 5.0)
+        self.row_noise = self._settings_slider_row(c1_x, 0.374, cw, "Global measurement noise σ (Hz)", 0.0, 600.0, self.sim.cfg.noise_std, 5.0, section="core")
 
-        self._settings_heading(c1_x, 0.365, "Artifacts")
-        ax_see = self._register_settings_axis(self.fig.add_axes([c1_x, 0.328, cw, 0.032], facecolor=PANEL))
+        self._settings_heading(c1_x, 0.85, "Artifacts", section="artifacts")
+        ax_see = self._register_settings_axis(self.fig.add_axes([c1_x, 0.796, cw, 0.036], facecolor=PANEL), section="artifacts")
         self.btn_see = self._button(ax_see, "SEE Events: OFF")
         self.btn_see.on_clicked(self._toggle_see)
 
-        self.row_see_rate = self._settings_slider_row(c1_x, 0.291, cw, "SEE event rate (/hr)", 0.0, 20.0, 2.0, 0.5)
-        self.row_see_mag = self._settings_slider_row(c1_x, 0.254, cw, "SEE magnitude scale (Hz)", 50.0, 5000.0, 1000.0, 10.0)
+        self.row_see_rate = self._settings_slider_row(c1_x, 0.742, cw, "SEE event rate (/hr)", 0.0, 20.0, 2.0, 0.5, section="artifacts")
+        self.row_see_mag = self._settings_slider_row(c1_x, 0.688, cw, "SEE magnitude scale (Hz)", 50.0, 5000.0, 1000.0, 10.0, section="artifacts")
 
-        ax_readout = self._register_settings_axis(self.fig.add_axes([c1_x, 0.217, cw, 0.032], facecolor=PANEL))
+        ax_readout = self._register_settings_axis(self.fig.add_axes([c1_x, 0.632, cw, 0.036], facecolor=PANEL), section="artifacts")
         self.btn_readout = self._button(ax_readout, "Readout errors: OFF")
         self.btn_readout.on_clicked(self._toggle_readout)
 
-        self.row_readout_prob = self._settings_slider_row(c1_x, 0.180, cw, "Readout error probability", 0.0, 0.05, 0.005, 0.0005)
+        self.row_readout_prob = self._settings_slider_row(c1_x, 0.578, cw, "Readout error probability", 0.0, 0.05, 0.005, 0.0005, section="artifacts")
 
-        self._settings_heading(c2_x, 0.90, "Temperature")
-        self._settings_label(c2_x, 0.885, "Profile")
-        ax_t_mode = self._register_settings_axis(self.fig.add_axes([c2_x, 0.785, cw, 0.10], facecolor=PANEL))
+        self._settings_heading(c2_x, 0.85, "Temperature", section="temperature")
+        self._settings_label(c2_x, 0.835, "Profile", section="temperature")
+        ax_t_mode = self._register_settings_axis(self.fig.add_axes([c2_x, 0.725, cw, 0.10], facecolor=PANEL), section="temperature")
         self.rb_temp_mode = RadioButtons(ax_t_mode, ("Constant", "Sinusoidal", "Linear", "Zigzag", "Step"), active=0)
         self._configure_radio(self.rb_temp_mode)
         self.rb_temp_mode.on_clicked(self._on_temp_mode)
 
-        temp_start = 0.736
-        temp_step = 0.036
+        temp_start = 0.67
+        temp_step = 0.040
         self.temp_rows = {
-            "base": self._settings_slider_row(c2_x, temp_start - 0 * temp_step, cw, "Base (°C)", -50.0, 120.0, 25.0, 0.5),
-            "amplitude": self._settings_slider_row(c2_x, temp_start - 1 * temp_step, cw, "Amplitude (°C)", 0.0, 80.0, 0.0, 0.5),
-            "period": self._settings_slider_row(c2_x, temp_start - 2 * temp_step, cw, "Period (min)", 1.0, 240.0, 30.0, 1.0),
-            "phase": self._settings_slider_row(c2_x, temp_start - 3 * temp_step, cw, "Phase (deg)", -180.0, 180.0, 0.0, 1.0),
-            "start": self._settings_slider_row(c2_x, temp_start - 4 * temp_step, cw, "Start (°C)", -50.0, 120.0, 25.0, 0.5),
-            "slope": self._settings_slider_row(c2_x, temp_start - 5 * temp_step, cw, "Slope (°C/min)", -2.0, 2.0, 0.0, 0.01),
-            "clamp_min": self._settings_slider_row(c2_x, temp_start - 6 * temp_step, cw, "Clamp min (°C)", -50.0, 120.0, 10.0, 0.5),
-            "clamp_max": self._settings_slider_row(c2_x, temp_start - 7 * temp_step, cw, "Clamp max (°C)", -50.0, 120.0, 40.0, 0.5),
-            "center": self._settings_slider_row(c2_x, temp_start - 8 * temp_step, cw, "Center (°C)", -50.0, 120.0, 25.0, 0.5),
-            "low": self._settings_slider_row(c2_x, temp_start - 9 * temp_step, cw, "Low level (°C)", -50.0, 120.0, 15.0, 0.5),
-            "high": self._settings_slider_row(c2_x, temp_start - 10 * temp_step, cw, "High level (°C)", -50.0, 120.0, 35.0, 0.5),
-            "duty": self._settings_slider_row(c2_x, temp_start - 11 * temp_step, cw, "Duty/Symmetry", 0.10, 0.90, 0.50, 0.01),
-            "noise": self._settings_slider_row(c2_x, temp_start - 12 * temp_step, cw, "Noise σ (°C)", 0.0, 20.0, 0.0, 0.1),
+            "base": self._settings_slider_row(c2_x, temp_start - 0 * temp_step, cw, "Base (°C)", -50.0, 120.0, 25.0, 0.5, section="temperature"),
+            "amplitude": self._settings_slider_row(c2_x, temp_start - 1 * temp_step, cw, "Amplitude (°C)", 0.0, 80.0, 0.0, 0.5, section="temperature"),
+            "period": self._settings_slider_row(c2_x, temp_start - 2 * temp_step, cw, "Period (min)", 1.0, 240.0, 30.0, 1.0, section="temperature"),
+            "phase": self._settings_slider_row(c2_x, temp_start - 3 * temp_step, cw, "Phase (deg)", -180.0, 180.0, 0.0, 1.0, section="temperature"),
+            "start": self._settings_slider_row(c2_x, temp_start - 4 * temp_step, cw, "Start (°C)", -50.0, 120.0, 25.0, 0.5, section="temperature"),
+            "slope": self._settings_slider_row(c2_x, temp_start - 5 * temp_step, cw, "Slope (°C/min)", -2.0, 2.0, 0.0, 0.01, section="temperature"),
+            "clamp_min": self._settings_slider_row(c2_x, temp_start - 6 * temp_step, cw, "Clamp min (°C)", -50.0, 120.0, 10.0, 0.5, section="temperature"),
+            "clamp_max": self._settings_slider_row(c2_x, temp_start - 7 * temp_step, cw, "Clamp max (°C)", -50.0, 120.0, 40.0, 0.5, section="temperature"),
+            "center": self._settings_slider_row(c2_x, temp_start - 8 * temp_step, cw, "Center (°C)", -50.0, 120.0, 25.0, 0.5, section="temperature"),
+            "low": self._settings_slider_row(c2_x, temp_start - 9 * temp_step, cw, "Low level (°C)", -50.0, 120.0, 15.0, 0.5, section="temperature"),
+            "high": self._settings_slider_row(c2_x, temp_start - 10 * temp_step, cw, "High level (°C)", -50.0, 120.0, 35.0, 0.5, section="temperature"),
+            "duty": self._settings_slider_row(c2_x, temp_start - 11 * temp_step, cw, "Duty/Symmetry", 0.10, 0.90, 0.50, 0.01, section="temperature"),
+            "noise": self._settings_slider_row(c2_x, temp_start - 12 * temp_step, cw, "Noise σ (°C)", 0.0, 20.0, 0.0, 0.1, section="temperature"),
         }
 
-        self._settings_heading(c3_x, 0.90, "Dose Rate")
-        self._settings_label(c3_x, 0.885, "Unit")
-        ax_d_unit = self._register_settings_axis(self.fig.add_axes([c3_x, 0.836, cw, 0.048], facecolor=PANEL))
+        self._settings_heading(c3_x, 0.85, "Dose Rate", section="dose")
+        self._settings_label(c3_x, 0.835, "Unit", section="dose")
+        ax_d_unit = self._register_settings_axis(self.fig.add_axes([c3_x, 0.774, cw, 0.05], facecolor=PANEL), section="dose")
         self.rb_dose_unit = RadioButtons(ax_d_unit, ("Gy/s", "mGy/s"), active=0)
         self._configure_radio(self.rb_dose_unit)
         self.rb_dose_unit.on_clicked(self._on_dose_unit)
 
-        self.row_dose_mag = self._settings_slider_row(c3_x, 0.785, cw, "Magnitude scale", 0.0001, 100.0, 0.001, 0.0001)
-        self.row_dose_fine = self._settings_slider_row(c3_x, 0.748, cw, "Fine tuning (selected unit)", -5.0, 5.0, 0.0, 0.01)
+        self.row_dose_mag = self._settings_slider_row(c3_x, 0.716, cw, "Magnitude scale", 0.0001, 100.0, 0.001, 0.0001, section="dose")
+        self.row_dose_fine = self._settings_slider_row(c3_x, 0.662, cw, "Fine tuning (selected unit)", -5.0, 5.0, 0.0, 0.01, section="dose")
 
-        self._settings_label(c3_x, 0.735, "Profile")
-        ax_d_mode = self._register_settings_axis(self.fig.add_axes([c3_x, 0.642, cw, 0.09], facecolor=PANEL))
+        self._settings_label(c3_x, 0.649, "Profile", section="dose")
+        ax_d_mode = self._register_settings_axis(self.fig.add_axes([c3_x, 0.553, cw, 0.09], facecolor=PANEL), section="dose")
         self.rb_dose_mode = RadioButtons(ax_d_mode, ("Constant", "Sinusoidal", "Linear", "Zigzag", "Step"), active=0)
         self._configure_radio(self.rb_dose_mode)
         self.rb_dose_mode.on_clicked(self._on_dose_mode)
 
-        dose_start = 0.600
-        dose_step = 0.034
+        dose_start = 0.498
+        dose_step = 0.038
         self.dose_rows = {
-            "base": self._settings_slider_row(c3_x, dose_start - 0 * dose_step, cw, "Base (unit/s)", 0.0, 50.0, 0.01, 0.01),
-            "amplitude": self._settings_slider_row(c3_x, dose_start - 1 * dose_step, cw, "Amplitude (unit/s)", 0.0, 50.0, 0.0, 0.01),
-            "period": self._settings_slider_row(c3_x, dose_start - 2 * dose_step, cw, "Period (min)", 1.0, 240.0, 30.0, 1.0),
-            "phase": self._settings_slider_row(c3_x, dose_start - 3 * dose_step, cw, "Phase (deg)", -180.0, 180.0, 0.0, 1.0),
-            "start": self._settings_slider_row(c3_x, dose_start - 4 * dose_step, cw, "Start (unit/s)", 0.0, 50.0, 0.01, 0.01),
-            "slope": self._settings_slider_row(c3_x, dose_start - 5 * dose_step, cw, "Slope (unit/s/min)", -5.0, 5.0, 0.0, 0.01),
-            "clamp_min": self._settings_slider_row(c3_x, dose_start - 6 * dose_step, cw, "Clamp min (unit/s)", 0.0, 50.0, 0.0, 0.01),
-            "clamp_max": self._settings_slider_row(c3_x, dose_start - 7 * dose_step, cw, "Clamp max (unit/s)", 0.0, 50.0, 2.0, 0.01),
-            "center": self._settings_slider_row(c3_x, dose_start - 8 * dose_step, cw, "Center (unit/s)", 0.0, 50.0, 0.01, 0.01),
-            "low": self._settings_slider_row(c3_x, dose_start - 9 * dose_step, cw, "Low level (unit/s)", 0.0, 50.0, 0.005, 0.005),
-            "high": self._settings_slider_row(c3_x, dose_start - 10 * dose_step, cw, "High level (unit/s)", 0.0, 50.0, 0.02, 0.005),
-            "duty": self._settings_slider_row(c3_x, dose_start - 11 * dose_step, cw, "Duty/Symmetry", 0.10, 0.90, 0.50, 0.01),
-            "noise": self._settings_slider_row(c3_x, dose_start - 12 * dose_step, cw, "Noise σ (fraction)", 0.0, 1.0, 0.0, 0.01),
+            "base": self._settings_slider_row(c3_x, dose_start - 0 * dose_step, cw, "Base (unit/s)", 0.0, 50.0, 0.01, 0.01, section="dose"),
+            "amplitude": self._settings_slider_row(c3_x, dose_start - 1 * dose_step, cw, "Amplitude (unit/s)", 0.0, 50.0, 0.0, 0.01, section="dose"),
+            "period": self._settings_slider_row(c3_x, dose_start - 2 * dose_step, cw, "Period (min)", 1.0, 240.0, 30.0, 1.0, section="dose"),
+            "phase": self._settings_slider_row(c3_x, dose_start - 3 * dose_step, cw, "Phase (deg)", -180.0, 180.0, 0.0, 1.0, section="dose"),
+            "start": self._settings_slider_row(c3_x, dose_start - 4 * dose_step, cw, "Start (unit/s)", 0.0, 50.0, 0.01, 0.01, section="dose"),
+            "slope": self._settings_slider_row(c3_x, dose_start - 5 * dose_step, cw, "Slope (unit/s/min)", -5.0, 5.0, 0.0, 0.01, section="dose"),
+            "clamp_min": self._settings_slider_row(c3_x, dose_start - 6 * dose_step, cw, "Clamp min (unit/s)", 0.0, 50.0, 0.0, 0.01, section="dose"),
+            "clamp_max": self._settings_slider_row(c3_x, dose_start - 7 * dose_step, cw, "Clamp max (unit/s)", 0.0, 50.0, 2.0, 0.01, section="dose"),
+            "center": self._settings_slider_row(c3_x, dose_start - 8 * dose_step, cw, "Center (unit/s)", 0.0, 50.0, 0.01, 0.01, section="dose"),
+            "low": self._settings_slider_row(c3_x, dose_start - 9 * dose_step, cw, "Low level (unit/s)", 0.0, 50.0, 0.005, 0.005, section="dose"),
+            "high": self._settings_slider_row(c3_x, dose_start - 10 * dose_step, cw, "High level (unit/s)", 0.0, 50.0, 0.02, 0.005, section="dose"),
+            "duty": self._settings_slider_row(c3_x, dose_start - 11 * dose_step, cw, "Duty/Symmetry", 0.10, 0.90, 0.50, 0.01, section="dose"),
+            "noise": self._settings_slider_row(c3_x, dose_start - 12 * dose_step, cw, "Noise σ (fraction)", 0.0, 1.0, 0.0, 0.01, section="dose"),
         }
 
-        ax_help = self._register_settings_axis(self.fig.add_axes([0.182, 0.05, 0.757, 0.11], facecolor=PANEL))
+        help_left = c1_x
+        help_right = c3_x + cw
+        ax_help = self._register_settings_axis(self.fig.add_axes([help_left, 0.05, help_right - help_left, 0.11], facecolor=PANEL), section="core")
         self._panel_style(ax_help)
         ax_help.set_xticks([])
         ax_help.set_yticks([])
@@ -421,6 +522,7 @@ class Dashboard:
         self._update_temp_rows()
         self._update_dose_rows()
         self._update_artifacts_style()
+        self._sync_settings_visibility()
 
     def _update_temp_rows(self) -> None:
         visible = {
@@ -463,13 +565,10 @@ class Dashboard:
             ax.set_visible(show_graph)
         for txt in self.graph_texts:
             txt.set_visible(show_graph)
-        for ax in self.settings_axes:
-            ax.set_visible(not show_graph)
-        for txt in self.settings_texts:
-            txt.set_visible(not show_graph)
 
         self.state.active_panel = panel
         self._set_nav_active(panel)
+        self._sync_settings_visibility()
         self.fig.canvas.draw_idle()
 
     def _on_palette_changed(self, label: str) -> None:

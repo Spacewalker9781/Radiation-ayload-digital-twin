@@ -47,8 +47,10 @@ class DosimeterSimulator:
         self.see_enabled = False
         self.see_rate_hr = 2.0
         self.see_mag_hz = 1000.0
+        self.see_targets: Dict[str, bool] = {s.name: True for s in sensors}
         self.readout_enabled = False
         self.readout_prob = 0.0
+        self.readout_targets: Dict[str, bool] = {s.name: True for s in sensors}
 
         self._allocate()
 
@@ -108,7 +110,7 @@ class DosimeterSimulator:
                 st.freq = cfg.max_freq - temp_shift
                 continue
 
-            if self.see_enabled and self.see_rate_hr > 0.0:
+            if self.see_enabled and self.see_targets.get(sensor.name, False) and self.see_rate_hr > 0.0:
                 if np.random.random() < self.see_rate_hr / 3600.0 * cfg.dt:
                     mag = np.random.exponential(self.see_mag_hz)
                     direction = -1.0 if np.random.random() < 0.8 else 1.0
@@ -126,7 +128,7 @@ class DosimeterSimulator:
                 st.append_dose(np.nan)
                 continue
 
-            if self.readout_enabled and np.random.random() < self.readout_prob:
+            if self.readout_enabled and self.readout_targets.get(sensor.name, False) and np.random.random() < self.readout_prob:
                 raw_freq = ref_value + np.random.normal(0.0, self.noise_std * 0.3)
 
             self.raw_data[sensor.name][index] = raw_freq
