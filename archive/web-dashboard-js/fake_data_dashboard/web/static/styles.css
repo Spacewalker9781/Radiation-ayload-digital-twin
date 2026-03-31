@@ -43,11 +43,16 @@ body {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px 10px;
   background: var(--card);
   border: 1px solid var(--line);
   border-radius: 16px;
   padding: 12px;
+}
+
+.controls label {
+  font-weight: 600;
+  white-space: nowrap;
 }
 
 .controls input {

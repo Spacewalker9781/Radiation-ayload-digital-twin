@@ -27,7 +27,7 @@ class DoseProfileInput(ProfileInput):
     """Dose profile with unit conversion and output scaling controls."""
 
     unit: DoseUnit = "Gy/s"
-    magnitude_scale: float = Field(default=0.001, ge=0.0001, le=100.0)
+    magnitude_scale: float = Field(default=1.0, ge=0.0001, le=100.0)
     fine_tune: float = Field(default=0.0, ge=-5.0, le=5.0)
 
 
@@ -76,6 +76,7 @@ class SimulationResult(BaseModel):
     dose_smoothed: Dict[str, List[Optional[float]]]
     temperature: List[Optional[float]]
     dose_input_gy_s: List[Optional[float]]
+    axis_bounds: Dict[str, Dict[str, float]] = Field(default_factory=dict)
 
 
 class ApiError(BaseModel):

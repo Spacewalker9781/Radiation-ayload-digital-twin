@@ -22,6 +22,5 @@ def _dose_tick_label(value: float, _pos: float) -> str:
 
 def apply_dose_axis_formatter(ax: Axes) -> None:
     """Apply a stable formatter policy that suppresses scientific offset text."""
-    ax.ticklabel_format(axis="y", style="plain", useOffset=False)
     ax.yaxis.set_major_formatter(FuncFormatter(_dose_tick_label))
     ax.yaxis.offsetText.set_visible(False)

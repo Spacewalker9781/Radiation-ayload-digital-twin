@@ -22,6 +22,15 @@
       <label for="duration">Duration (seconds)</label>
       <input id="duration" type="number" min="10" max="86400" step="10" value="1800">
 
+      <label for="noise-std">Noise std (Hz)</label>
+      <input id="noise-std" type="number" min="0" max="600" step="1" value="150">
+
+      <label for="temp-base">Temp base (degC)</label>
+      <input id="temp-base" type="number" min="-20" max="120" step="0.5" value="25">
+
+      <label for="dose-base">Dose base (Gy/s)</label>
+      <input id="dose-base" type="number" min="0" max="5" step="0.001" value="0.01">
+
       <button id="start-btn" type="button">Start</button>
       <button id="refresh-btn" type="button">Refresh</button>
       <button id="stop-btn" type="button">Stop</button>
