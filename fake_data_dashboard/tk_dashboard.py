@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import tkinter as tk
 from tkinter import ttk
-from typing import Dict
+from typing import Callable, Dict
 
 import numpy as np
 
@@ -31,6 +31,8 @@ class LineChartCanvas(tk.Canvas):
         self.title = title
         self.y_label = y_label
         self.series: list[dict] = []
+        self.max_line_points = 2200
+        self.max_scatter_points = 1100
         self.bind("<Configure>", lambda _: self.redraw())
 
     def set_series(self, series: list[dict]) -> None:
@@ -93,18 +95,62 @@ class LineChartCanvas(tk.Canvas):
         ymax += ypad
         return xmin, xmax, ymin, ymax
 
+    @staticmethod
+    def _format_time_tick(hours_value: float, span_hours: float) -> str:
+        if span_hours <= 0.4:
+            total_seconds = max(0, int(round(hours_value * 3600.0)))
+            mins = total_seconds // 60
+            secs = total_seconds % 60
+            return f"{mins:02d}:{secs:02d}"
+        if span_hours <= 6.0:
+            total_minutes = max(0, int(round(hours_value * 60.0)))
+            hrs = total_minutes // 60
+            mins = total_minutes % 60
+            return f"{hrs:02d}:{mins:02d}"
+        return f"{hours_value:.1f}h"
+
+    @staticmethod
+    def _minmax_decimate(px: np.ndarray, py: np.ndarray, max_points: int) -> tuple[np.ndarray, np.ndarray]:
+        if px.size <= max_points or max_points < 8:
+            return px, py
+
+        buckets = max(1, max_points // 2)
+        edges = np.linspace(0, px.size, buckets + 1, dtype=int)
+        keep: list[int] = [0]
+
+        for i in range(buckets):
+            start = edges[i]
+            end = edges[i + 1]
+            if end - start <= 0:
+                continue
+            y_part = py[start:end]
+            if y_part.size == 0:
+                continue
+
+            min_idx = start + int(np.argmin(y_part))
+            max_idx = start + int(np.argmax(y_part))
+            if min_idx <= max_idx:
+                keep.extend([min_idx, max_idx])
+            else:
+                keep.extend([max_idx, min_idx])
+
+        keep.append(px.size - 1)
+        idx = np.array(sorted(set(keep)), dtype=int)
+        return px[idx], py[idx]
+
     def redraw(self) -> None:
         self.delete("all")
 
         w = max(1, self.winfo_width())
         h = max(1, self.winfo_height())
-        left, right, top, bottom = 60, 12, 28, 34
+        left, right, top, bottom = 74, 12, 28, 50
         pw = max(1, w - left - right)
         ph = max(1, h - top - bottom)
 
         self.create_text(10, 12, text=self.title, anchor="w", fill=TEXT, font=("Segoe UI", 10, "bold"))
-        self.create_text(12, h // 2, text=self.y_label, anchor="w", fill="#9AA4B2", angle=90, font=("Segoe UI", 8))
-        self.create_text(left + pw // 2, h - 12, text="Time (hours)", anchor="s", fill="#9AA4B2", font=("Segoe UI", 8))
+        y_label_x = max(14, left - 48)
+        self.create_text(y_label_x, top + ph / 2, text=self.y_label, anchor="center", fill="#9AA4B2", angle=90, font=("Segoe UI", 8))
+        self.create_text(left + pw // 2, h - 4, text="Time (simulation hours)", anchor="s", fill="#9AA4B2", font=("Segoe UI", 8))
         self.create_rectangle(left, top, left + pw, top + ph, outline=GRID)
 
         bounds = self._collect_bounds()
@@ -112,10 +158,26 @@ class LineChartCanvas(tk.Canvas):
             return
         xmin, xmax, ymin, ymax = bounds
 
-        self.create_text(left - 4, top, text=_fmt_num(ymax), anchor="e", fill="#9AA4B2", font=("Consolas", 8))
-        self.create_text(left - 4, top + ph, text=_fmt_num(ymin), anchor="e", fill="#9AA4B2", font=("Consolas", 8))
-        self.create_text(left, top + ph + 12, text=f"{xmin:.2f}", anchor="w", fill="#9AA4B2", font=("Consolas", 8))
-        self.create_text(left + pw, top + ph + 12, text=f"{xmax:.2f}", anchor="e", fill="#9AA4B2", font=("Consolas", 8))
+        self.create_text(left - 8, top, text=_fmt_num(ymax), anchor="e", fill="#9AA4B2", font=("Consolas", 8))
+        self.create_text(left - 8, top + ph / 2, text=_fmt_num((ymax + ymin) / 2.0), anchor="e", fill="#9AA4B2", font=("Consolas", 8))
+        self.create_text(left - 8, top + ph, text=_fmt_num(ymin), anchor="e", fill="#9AA4B2", font=("Consolas", 8))
+        self.create_line(left, top + ph / 2, left + pw, top + ph / 2, fill=GRID, dash=(2, 3))
+
+        tick_count = max(3, min(6, pw // 140))
+        span_hours = xmax - xmin
+        for i in range(tick_count + 1):
+            frac = i / tick_count
+            x_tick = left + frac * pw
+            t_value = xmin + frac * span_hours
+            self.create_line(x_tick, top + ph, x_tick, top + ph + 4, fill=GRID)
+            self.create_text(
+                x_tick,
+                top + ph + 8,
+                text=self._format_time_tick(t_value, span_hours),
+                anchor="n",
+                fill="#9AA4B2",
+                font=("Consolas", 8),
+            )
 
         def map_x(values: np.ndarray) -> np.ndarray:
             return left + (values - xmin) / (xmax - xmin) * pw
@@ -137,7 +199,7 @@ class LineChartCanvas(tk.Canvas):
                 ys_f = ys[finite]
                 px = map_x(xs_f)
                 py = map_y(ys_f)
-                stride = max(1, px.size // 1500)
+                stride = max(1, px.size // max(200, self.max_scatter_points))
                 for xpt, ypt in zip(px[::stride], py[::stride]):
                     self.create_oval(xpt - 1, ypt - 1, xpt + 1, ypt + 1, fill=color, outline=color)
                 continue
@@ -145,6 +207,7 @@ class LineChartCanvas(tk.Canvas):
             for xseg, yseg in self._segments(xs, ys):
                 px = map_x(xseg)
                 py = map_y(yseg)
+                px, py = self._minmax_decimate(px, py, max(300, self.max_line_points))
                 points = np.column_stack([px, py]).ravel().tolist()
                 self.create_line(points, fill=color, width=1.5)
 
@@ -204,8 +267,12 @@ class TkDashboard:
         self.temp_mode = tk.StringVar(value="constant")
         self.dose_mode = tk.StringVar(value="constant")
         self.dose_unit = tk.StringVar(value="Gy/s")
+        self._last_dose_unit = "Gy/s"
         self.dose_mag = tk.DoubleVar(value=0.001)
         self.dose_fine = tk.DoubleVar(value=0.0)
+        self.graph_window_mode = tk.StringVar(value="Auto")
+        self.plot_quality = tk.StringVar(value="Balanced")
+        self.plot_point_budget = tk.DoubleVar(value=2200.0)
 
         self.temp_params: Dict[str, tk.DoubleVar] = {
             "base": tk.DoubleVar(value=25.0),
@@ -246,14 +313,18 @@ class TkDashboard:
 
         self.temp_rows: Dict[str, tk.Frame] = {}
         self.dose_rows: Dict[str, tk.Frame] = {}
+        self._row_refreshers: list[Callable[[], None]] = []
 
         self.chart_ref: LineChartCanvas
         self.chart_raw: LineChartCanvas
         self.chart_dose: LineChartCanvas
         self.chart_temp: LineChartCanvas
         self.summary_label: tk.Label
+        self.legend_sensor_labels: list[tk.Label] = []
+        self.legend_temp_label: tk.Label | None = None
 
         self._build_ui()
+        self.plot_point_budget.trace_add("write", lambda *_: (not self.running) and self._refresh_graphs())
 
     def _set_feedback(self, text: str) -> None:
         self.feedback_text.set(text)
@@ -272,6 +343,9 @@ class TkDashboard:
         *,
         res: float = 0.01,
         feedback_key: str,
+        unit: str = "",
+        help_text: str = "",
+        unit_provider: Callable[[], str] | None = None,
     ) -> tk.Frame:
         row = tk.Frame(master, bg=PANEL)
         row.pack(fill="x", pady=(0, 4))
@@ -279,12 +353,29 @@ class TkDashboard:
         top = tk.Frame(row, bg=PANEL)
         top.pack(fill="x")
         tk.Label(top, text=text, bg=PANEL, fg=TEXT, font=("Segoe UI", 10)).pack(side="left")
-        value_lbl = tk.Label(top, text=_fmt_num(var.get()), bg=PANEL, fg="#7EE787", font=("Consolas", 9))
+        value_lbl = tk.Label(top, text="", bg=PANEL, fg="#7EE787", font=("Consolas", 9))
         value_lbl.pack(side="right")
 
+        def _effective_unit() -> str:
+            if unit_provider is not None:
+                return unit_provider()
+            return unit
+
+        def _fmt_with_unit(value: float) -> str:
+            current_unit = _effective_unit().strip()
+            if not current_unit:
+                return _fmt_num(value)
+            return f"{_fmt_num(value)} {current_unit}"
+
+        def _refresh_value_label() -> None:
+            value_lbl.configure(text=_fmt_with_unit(var.get()))
+
+        _refresh_value_label()
+        self._row_refreshers.append(_refresh_value_label)
+
         def on_change(_value: str) -> None:
-            value_lbl.configure(text=_fmt_num(var.get()))
-            self._set_feedback(f"{feedback_key} -> {_fmt_num(var.get())}")
+            _refresh_value_label()
+            self._set_feedback(f"{feedback_key} -> {_fmt_with_unit(var.get())}")
 
         scale = tk.Scale(
             row,
@@ -303,7 +394,62 @@ class TkDashboard:
             command=on_change,
         )
         scale.pack(fill="x")
+        if help_text:
+            tk.Label(row, text=help_text, bg=PANEL, fg="#9AA4B2", font=("Segoe UI", 8)).pack(anchor="w", pady=(0, 1))
         return row
+
+    def _refresh_row_value_labels(self) -> None:
+        for refresh in self._row_refreshers:
+            refresh()
+
+    def _create_collapsible_panel(
+        self,
+        parent: tk.Misc,
+        title: str,
+        *,
+        expanded: bool = True,
+        padx: int = 10,
+        pady: int = 10,
+    ) -> tuple[tk.Frame, tk.Frame]:
+        shell = tk.Frame(parent, bg=PANEL, highlightthickness=1, highlightbackground=GRID, padx=padx, pady=pady)
+        header = tk.Frame(shell, bg=PANEL)
+        header.pack(fill="x")
+
+        body = tk.Frame(shell, bg=PANEL)
+        state = {"open": expanded}
+
+        button = tk.Button(
+            header,
+            text="",
+            bg=PANEL,
+            fg=BLUE,
+            activebackground=PANEL,
+            activeforeground=BLUE,
+            bd=0,
+            font=("Segoe UI", 10, "bold"),
+            padx=0,
+            pady=0,
+            anchor="w",
+        )
+        button.pack(side="left", anchor="w")
+
+        def sync_label() -> None:
+            marker = "▼" if state["open"] else "▶"
+            button.configure(text=f"{marker} {title}")
+
+        def toggle() -> None:
+            state["open"] = not state["open"]
+            if state["open"]:
+                body.pack(fill="both", expand=True, pady=(6, 0))
+            else:
+                body.pack_forget()
+            sync_label()
+
+        button.configure(command=toggle)
+        sync_label()
+        if expanded:
+            body.pack(fill="both", expand=True, pady=(6, 0))
+        return shell, body
 
     def _make_scrollable_settings(self, parent: tk.Frame) -> tk.Frame:
         shell = tk.Frame(parent, bg=BG)
@@ -334,7 +480,7 @@ class TkDashboard:
             step = -1 if event.delta > 0 else 1
             canvas.yview_scroll(step, "units")
 
-        canvas.bind_all("<MouseWheel>", on_wheel)
+        canvas.bind("<MouseWheel>", on_wheel)
         return body
 
     def _sync_artifact_targets(self) -> None:
@@ -356,6 +502,60 @@ class TkDashboard:
             self.readout_targets[sensor.name].set(enabled)
         self._sync_artifact_targets()
         self._set_feedback(f"Artifact targets -> {location}")
+
+    def _refresh_palette_visuals(self) -> None:
+        palette = PALETTES[self.palette_name.get()]
+        for i, lbl in enumerate(self.legend_sensor_labels):
+            lbl.configure(fg=palette["sensors"][i])
+        if self.legend_temp_label is not None:
+            self.legend_temp_label.configure(fg=palette["temperature"])
+        if not self.running:
+            self._refresh_graphs()
+
+    def _on_dose_unit_changed(self) -> None:
+        old_unit = self._last_dose_unit
+        new_unit = self.dose_unit.get()
+        if old_unit == new_unit:
+            return
+
+        factor = 1000.0 if old_unit == "Gy/s" and new_unit == "mGy/s" else 0.001
+        scaled_keys = (
+            "base",
+            "amplitude",
+            "start",
+            "slope",
+            "clamp_min",
+            "clamp_max",
+            "center",
+            "low",
+            "high",
+        )
+        for key in scaled_keys:
+            self.dose_params[key].set(self.dose_params[key].get() * factor)
+        self.dose_fine.set(self.dose_fine.get() * factor)
+
+        self._last_dose_unit = new_unit
+        self._refresh_row_value_labels()
+        self._set_feedback(f"Dose unit -> {new_unit} (values rescaled to preserve physical dose)")
+        if not self.running:
+            self._refresh_graphs()
+
+    def _on_graph_window_changed(self) -> None:
+        self._set_feedback(f"Graph window -> {self.graph_window_mode.get()}")
+        if not self.running:
+            self._refresh_graphs()
+
+    def _on_plot_quality_changed(self) -> None:
+        quality = self.plot_quality.get()
+        if quality == "Fast":
+            self.plot_point_budget.set(1200.0)
+        elif quality == "Detail":
+            self.plot_point_budget.set(4200.0)
+        else:
+            self.plot_point_budget.set(2200.0)
+        self._set_feedback(f"Plot quality -> {quality}")
+        if not self.running:
+            self._refresh_graphs()
 
     def _build_ui(self) -> None:
         title = tk.Label(
@@ -400,7 +600,7 @@ class TkDashboard:
         btn("Pause", self.pause)
         btn("Reset", self.reset)
 
-        tk.Label(toolbar, text="Speed", bg=PANEL, fg=TEXT, font=("Segoe UI", 10)).pack(side="left", padx=(14, 0))
+        tk.Label(toolbar, text="Simulation speed (x realtime)", bg=PANEL, fg=TEXT, font=("Segoe UI", 10)).pack(side="left", padx=(14, 0))
         tk.Scale(
             toolbar,
             variable=self.speed_value,
@@ -415,22 +615,69 @@ class TkDashboard:
             bd=0,
             activebackground=BLUE,
             length=220,
-            command=lambda _v: self._set_feedback(f"Speed -> {self.speed_value.get():.1f}x"),
+            command=lambda _v: self._set_feedback(f"Simulation speed -> {self.speed_value.get():.1f}x realtime"),
         ).pack(side="left", padx=(6, 12))
+        tk.Label(
+            toolbar,
+            text="Higher values advance simulation time faster per update.",
+            bg=PANEL,
+            fg="#9AA4B2",
+            font=("Segoe UI", 8),
+        ).pack(side="left", padx=(0, 8))
 
         tk.Checkbutton(
             toolbar,
-            text="Rolling 30 min",
+            text="Follow Latest (30 min)",
             variable=self.rolling_view,
             bg=PANEL,
             fg=TEXT,
             selectcolor=PANEL,
             activebackground=PANEL,
             activeforeground=TEXT,
-            command=lambda: self._set_feedback(
-                "View -> Rolling 30 min" if self.rolling_view.get() else "View -> Full history"
+            command=lambda: (
+                self._set_feedback("View -> Follow latest 30 min" if self.rolling_view.get() else "View -> Auto"),
+                (not self.running) and self._refresh_graphs(),
             ),
         ).pack(side="left")
+
+        graph_ctrl = tk.Frame(toolbar, bg=PANEL)
+        graph_ctrl.pack(side="left", padx=(12, 0))
+
+        tk.Label(graph_ctrl, text="Window", bg=PANEL, fg=TEXT, font=("Segoe UI", 9)).pack(side="left", padx=(0, 4))
+        window_box = ttk.Combobox(
+            graph_ctrl,
+            textvariable=self.graph_window_mode,
+            values=["Auto", "Full", "2 h", "1 h", "30 min", "10 min"],
+            width=8,
+            state="readonly",
+        )
+        window_box.pack(side="left", padx=(0, 8))
+        window_box.bind("<<ComboboxSelected>>", lambda _e: self._on_graph_window_changed())
+
+        tk.Label(graph_ctrl, text="Quality", bg=PANEL, fg=TEXT, font=("Segoe UI", 9)).pack(side="left", padx=(0, 4))
+        quality_box = ttk.Combobox(
+            graph_ctrl,
+            textvariable=self.plot_quality,
+            values=["Fast", "Balanced", "Detail"],
+            width=9,
+            state="readonly",
+        )
+        quality_box.pack(side="left", padx=(0, 8))
+        quality_box.bind("<<ComboboxSelected>>", lambda _e: self._on_plot_quality_changed())
+
+        tk.Label(graph_ctrl, text="Palette", bg=PANEL, fg=TEXT, font=("Segoe UI", 9)).pack(side="left", padx=(0, 4))
+        palette_box = ttk.Combobox(
+            graph_ctrl,
+            textvariable=self.palette_name,
+            values=list(PALETTES.keys()),
+            width=10,
+            state="readonly",
+        )
+        palette_box.pack(side="left")
+        palette_box.bind(
+            "<<ComboboxSelected>>",
+            lambda _e: (self._set_feedback(f"Palette -> {self.palette_name.get()}"), self._refresh_palette_visuals()),
+        )
 
         tk.Label(toolbar, textvariable=self.status_text, bg=PANEL, fg="#7EE787", font=("Segoe UI", 10, "bold")).pack(
             side="right", padx=12
@@ -444,12 +691,20 @@ class TkDashboard:
         legend = tk.Frame(parent, bg=PANEL, highlightthickness=1, highlightbackground=GRID)
         legend.pack(fill="x", pady=(0, 8))
         tk.Label(legend, text="Legend", bg=PANEL, fg=BLUE, font=("Segoe UI", 10, "bold")).pack(side="left", padx=10)
+        self.legend_sensor_labels = []
         for i, sensor in enumerate(SENSOR_CONFIGS):
             c = PALETTES[self.palette_name.get()]["sensors"][i]
-            tk.Label(legend, text=sensor.name, bg=PANEL, fg=c, font=("Segoe UI", 10, "bold")).pack(side="left", padx=16)
-        tk.Label(legend, text="Temperature", bg=PANEL, fg=PALETTES[self.palette_name.get()]["temperature"], font=("Segoe UI", 10, "bold")).pack(
-            side="left", padx=16
+            label = tk.Label(legend, text=sensor.name, bg=PANEL, fg=c, font=("Segoe UI", 10, "bold"))
+            label.pack(side="left", padx=16)
+            self.legend_sensor_labels.append(label)
+        self.legend_temp_label = tk.Label(
+            legend,
+            text="Temperature",
+            bg=PANEL,
+            fg=PALETTES[self.palette_name.get()]["temperature"],
+            font=("Segoe UI", 10, "bold"),
         )
+        self.legend_temp_label.pack(side="left", padx=16)
 
         charts = tk.Frame(parent, bg=BG)
         charts.pack(fill="both", expand=True)
@@ -479,32 +734,55 @@ class TkDashboard:
         top = tk.Frame(body, bg=BG)
         top.pack(fill="both", expand=True)
 
-        left = tk.Frame(top, bg=PANEL, highlightthickness=1, highlightbackground=GRID, padx=10, pady=10)
-        mid = tk.Frame(top, bg=PANEL, highlightthickness=1, highlightbackground=GRID, padx=10, pady=10)
-        right = tk.Frame(top, bg=PANEL, highlightthickness=1, highlightbackground=GRID, padx=10, pady=10)
-        left.pack(side="left", fill="both", expand=True, padx=6, pady=6)
-        mid.pack(side="left", fill="both", expand=True, padx=6, pady=6)
-        right.pack(side="left", fill="both", expand=True, padx=6, pady=6)
+        left_shell, left = self._create_collapsible_panel(top, "Simulation and Sensors", expanded=True)
+        mid_shell, mid = self._create_collapsible_panel(top, "Temperature", expanded=True)
+        right_shell, right = self._create_collapsible_panel(top, "Dose", expanded=True)
+        left_shell.pack(side="left", fill="both", expand=True, padx=6, pady=6)
+        mid_shell.pack(side="left", fill="both", expand=True, padx=6, pady=6)
+        right_shell.pack(side="left", fill="both", expand=True, padx=6, pady=6)
 
-        self._label(left, "Simulation", fg=BLUE, bold=True).pack(anchor="w", pady=(0, 4))
-        self._create_scale_row(left, "Global measurement noise sigma (Hz)", self.noise_value, 0.0, 600.0, res=5.0, feedback_key="Noise")
+        sim_shell, sim_section = self._create_collapsible_panel(left, "Simulation", expanded=True, padx=0, pady=0)
+        sim_shell.pack(fill="x")
+        self._create_scale_row(
+            sim_section,
+            "Global measurement noise sigma (Hz)",
+            self.noise_value,
+            0.0,
+            600.0,
+            res=5.0,
+            feedback_key="Noise",
+            unit="Hz",
+            help_text="Sensor noise standard deviation applied to all channels.",
+        )
 
-        self._label(left, "Sensor Parameters", fg=BLUE, bold=True).pack(anchor="w", pady=(8, 4))
+        sensors_shell, sensors_section = self._create_collapsible_panel(left, "Sensor Parameters", expanded=True, padx=0, pady=0)
+        sensors_shell.pack(fill="x", pady=(8, 0))
         for sensor in SENSOR_CONFIGS:
-            self._label(left, sensor.name, bold=True).pack(anchor="w", pady=(4, 0))
-            self._create_scale_row(left, "Radiation (Hz/Gy)", self.rad_values[sensor.name], 10000.0, 220000.0, res=1000.0, feedback_key=f"{sensor.name} rad")
+            self._label(sensors_section, sensor.name, bold=True).pack(anchor="w", pady=(4, 0))
             self._create_scale_row(
-                left,
+                sensors_section,
+                "Radiation (Hz/Gy)",
+                self.rad_values[sensor.name],
+                10000.0,
+                220000.0,
+                res=1000.0,
+                feedback_key=f"{sensor.name} rad",
+                unit="Hz/Gy",
+            )
+            self._create_scale_row(
+                sensors_section,
                 "Temperature sensitivity (Hz/°C)",
                 self.temp_gain_values[sensor.name],
                 200.0,
                 1500.0,
                 res=1.0,
                 feedback_key=f"{sensor.name} temp Hz/°C",
+                unit="Hz/°C",
             )
 
-        self._label(mid, "Temperature", fg=BLUE, bold=True).pack(anchor="w", pady=(0, 4))
-        mode_row = tk.Frame(mid, bg=PANEL)
+        temp_shell, temp_section = self._create_collapsible_panel(mid, "Temperature Profile", expanded=True, padx=0, pady=0)
+        temp_shell.pack(fill="x")
+        mode_row = tk.Frame(temp_section, bg=PANEL)
         mode_row.pack(fill="x", pady=(0, 6))
 
         def on_temp_mode() -> None:
@@ -513,36 +791,38 @@ class TkDashboard:
             if not self.running:
                 self._refresh_graphs()
 
-        for mode in ("constant", "sinusoidal", "linear", "zigzag", "step"):
-            tk.Radiobutton(
-                mode_row,
-                text=mode.title(),
-                value=mode,
-                variable=self.temp_mode,
-                bg=PANEL,
-                fg=TEXT,
-                selectcolor=PANEL,
-                activebackground=PANEL,
-                activeforeground=TEXT,
-                command=on_temp_mode,
-            ).pack(side="left", padx=(0, 6))
+        tk.Label(mode_row, text="Profile:", bg=PANEL, fg=TEXT).pack(side="left")
+        temp_mode_display = tk.StringVar(value=self.temp_mode.get().title())
+        temp_mode_box = ttk.Combobox(
+            mode_row,
+            textvariable=temp_mode_display,
+            values=["Constant", "Sinusoidal", "Linear", "Zigzag", "Step"],
+            width=14,
+            state="readonly",
+        )
+        temp_mode_box.pack(side="left", padx=(8, 0))
+        temp_mode_box.bind(
+            "<<ComboboxSelected>>",
+            lambda _e: (self.temp_mode.set(temp_mode_display.get().lower()), on_temp_mode()),
+        )
 
-        self.temp_rows["base"] = self._create_scale_row(mid, "Base (degC)", self.temp_params["base"], -50.0, 120.0, res=0.5, feedback_key="Temp base")
-        self.temp_rows["amplitude"] = self._create_scale_row(mid, "Amplitude (degC)", self.temp_params["amplitude"], 0.0, 80.0, res=0.5, feedback_key="Temp amplitude")
-        self.temp_rows["period"] = self._create_scale_row(mid, "Period (min)", self.temp_params["period"], 1.0, 240.0, res=1.0, feedback_key="Temp period")
-        self.temp_rows["phase"] = self._create_scale_row(mid, "Phase (deg)", self.temp_params["phase"], -180.0, 180.0, res=1.0, feedback_key="Temp phase")
-        self.temp_rows["start"] = self._create_scale_row(mid, "Start (degC)", self.temp_params["start"], -50.0, 120.0, res=0.5, feedback_key="Temp start")
-        self.temp_rows["slope"] = self._create_scale_row(mid, "Slope (degC/min)", self.temp_params["slope"], -2.0, 2.0, res=0.01, feedback_key="Temp slope")
-        self.temp_rows["clamp_min"] = self._create_scale_row(mid, "Clamp min (degC)", self.temp_params["clamp_min"], -50.0, 120.0, res=0.5, feedback_key="Temp clamp min")
-        self.temp_rows["clamp_max"] = self._create_scale_row(mid, "Clamp max (degC)", self.temp_params["clamp_max"], -50.0, 120.0, res=0.5, feedback_key="Temp clamp max")
-        self.temp_rows["center"] = self._create_scale_row(mid, "Center (degC)", self.temp_params["center"], -50.0, 120.0, res=0.5, feedback_key="Temp center")
-        self.temp_rows["low"] = self._create_scale_row(mid, "Low level (degC)", self.temp_params["low"], -50.0, 120.0, res=0.5, feedback_key="Temp low")
-        self.temp_rows["high"] = self._create_scale_row(mid, "High level (degC)", self.temp_params["high"], -50.0, 120.0, res=0.5, feedback_key="Temp high")
-        self.temp_rows["duty"] = self._create_scale_row(mid, "Duty/symmetry", self.temp_params["duty"], 0.1, 0.9, res=0.01, feedback_key="Temp duty")
-        self.temp_rows["noise"] = self._create_scale_row(mid, "Noise sigma (degC)", self.temp_params["noise"], 0.0, 20.0, res=0.1, feedback_key="Temp noise")
+        self.temp_rows["base"] = self._create_scale_row(temp_section, "Base (degC)", self.temp_params["base"], -50.0, 120.0, res=0.5, feedback_key="Temp base", unit="degC", help_text="Baseline ambient temperature for the selected profile.")
+        self.temp_rows["amplitude"] = self._create_scale_row(temp_section, "Amplitude (degC)", self.temp_params["amplitude"], 0.0, 80.0, res=0.5, feedback_key="Temp amplitude", unit="degC", help_text="Peak variation around the profile center or base.")
+        self.temp_rows["period"] = self._create_scale_row(temp_section, "Period (min)", self.temp_params["period"], 1.0, 240.0, res=1.0, feedback_key="Temp period", unit="min")
+        self.temp_rows["phase"] = self._create_scale_row(temp_section, "Phase (deg)", self.temp_params["phase"], -180.0, 180.0, res=1.0, feedback_key="Temp phase", unit="deg")
+        self.temp_rows["start"] = self._create_scale_row(temp_section, "Start (degC)", self.temp_params["start"], -50.0, 120.0, res=0.5, feedback_key="Temp start", unit="degC")
+        self.temp_rows["slope"] = self._create_scale_row(temp_section, "Slope (degC/min)", self.temp_params["slope"], -2.0, 2.0, res=0.01, feedback_key="Temp slope", unit="degC/min", help_text="Rate of temperature change per simulation minute.")
+        self.temp_rows["clamp_min"] = self._create_scale_row(temp_section, "Clamp min (degC)", self.temp_params["clamp_min"], -50.0, 120.0, res=0.5, feedback_key="Temp clamp min", unit="degC")
+        self.temp_rows["clamp_max"] = self._create_scale_row(temp_section, "Clamp max (degC)", self.temp_params["clamp_max"], -50.0, 120.0, res=0.5, feedback_key="Temp clamp max", unit="degC")
+        self.temp_rows["center"] = self._create_scale_row(temp_section, "Center (degC)", self.temp_params["center"], -50.0, 120.0, res=0.5, feedback_key="Temp center", unit="degC")
+        self.temp_rows["low"] = self._create_scale_row(temp_section, "Low level (degC)", self.temp_params["low"], -50.0, 120.0, res=0.5, feedback_key="Temp low", unit="degC")
+        self.temp_rows["high"] = self._create_scale_row(temp_section, "High level (degC)", self.temp_params["high"], -50.0, 120.0, res=0.5, feedback_key="Temp high", unit="degC")
+        self.temp_rows["duty"] = self._create_scale_row(temp_section, "Duty cycle", self.temp_params["duty"], 0.1, 0.9, res=0.01, feedback_key="Temp duty", unit="ratio", help_text="Controls low-vs-high duration for step and zigzag profiles.")
+        self.temp_rows["noise"] = self._create_scale_row(temp_section, "Noise sigma (degC)", self.temp_params["noise"], 0.0, 20.0, res=0.1, feedback_key="Temp noise", unit="degC", help_text="Random variation added on top of the temperature profile.")
 
-        self._label(right, "Dose Rate", fg=BLUE, bold=True).pack(anchor="w", pady=(0, 4))
-        dose_mode_row = tk.Frame(right, bg=PANEL)
+        dose_shell, dose_section = self._create_collapsible_panel(right, "Dose Rate", expanded=True, padx=0, pady=0)
+        dose_shell.pack(fill="x")
+        dose_mode_row = tk.Frame(dose_section, bg=PANEL)
         dose_mode_row.pack(fill="x", pady=(0, 6))
 
         def on_dose_mode() -> None:
@@ -551,67 +831,67 @@ class TkDashboard:
             if not self.running:
                 self._refresh_graphs()
 
-        for mode in ("constant", "sinusoidal", "linear", "zigzag", "step"):
-            tk.Radiobutton(
-                dose_mode_row,
-                text=mode.title(),
-                value=mode,
-                variable=self.dose_mode,
-                bg=PANEL,
-                fg=TEXT,
-                selectcolor=PANEL,
-                activebackground=PANEL,
-                activeforeground=TEXT,
-                command=on_dose_mode,
-            ).pack(side="left", padx=(0, 6))
+        tk.Label(dose_mode_row, text="Profile:", bg=PANEL, fg=TEXT).pack(side="left")
+        dose_mode_display = tk.StringVar(value=self.dose_mode.get().title())
+        dose_mode_box = ttk.Combobox(
+            dose_mode_row,
+            textvariable=dose_mode_display,
+            values=["Constant", "Sinusoidal", "Linear", "Zigzag", "Step"],
+            width=14,
+            state="readonly",
+        )
+        dose_mode_box.pack(side="left", padx=(8, 0))
+        dose_mode_box.bind(
+            "<<ComboboxSelected>>",
+            lambda _e: (self.dose_mode.set(dose_mode_display.get().lower()), on_dose_mode()),
+        )
 
-        unit_row = tk.Frame(right, bg=PANEL)
+        unit_row = tk.Frame(dose_section, bg=PANEL)
         unit_row.pack(fill="x", pady=(0, 6))
         tk.Label(unit_row, text="Unit:", bg=PANEL, fg=TEXT).pack(side="left")
         unit_box = ttk.Combobox(unit_row, textvariable=self.dose_unit, values=["Gy/s", "mGy/s"], width=8, state="readonly")
         unit_box.pack(side="left", padx=8)
-        unit_box.bind(
-            "<<ComboboxSelected>>",
-            lambda _e: (
-                self._set_feedback(f"Dose unit -> {self.dose_unit.get()}"),
-                (not self.running) and self._refresh_graphs(),
-            ),
+        unit_box.bind("<<ComboboxSelected>>", lambda _e: self._on_dose_unit_changed())
+
+        self._create_scale_row(
+            dose_section,
+            "Profile gain",
+            self.dose_mag,
+            0.0001,
+            100.0,
+            res=0.0001,
+            feedback_key="Dose gain",
+            unit="x",
+            help_text="Gain applied to the generated profile before output offset.",
+        )
+        self._create_scale_row(
+            dose_section,
+            "Output offset",
+            self.dose_fine,
+            -5.0,
+            5.0,
+            res=0.01,
+            feedback_key="Dose offset",
+            unit_provider=lambda: self.dose_unit.get(),
+            help_text="Small additive offset after profile gain.",
         )
 
-        self._create_scale_row(right, "Magnitude scale", self.dose_mag, 0.0001, 100.0, res=0.0001, feedback_key="Dose magnitude")
-        self._create_scale_row(right, "Fine tuning", self.dose_fine, -5.0, 5.0, res=0.01, feedback_key="Dose fine")
+        self.dose_rows["base"] = self._create_scale_row(dose_section, "Base (unit/s)", self.dose_params["base"], 0.0, 50.0, res=0.01, feedback_key="Dose base", unit_provider=lambda: self.dose_unit.get(), help_text="Baseline dose rate before profile shaping.")
+        self.dose_rows["amplitude"] = self._create_scale_row(dose_section, "Amplitude (unit/s)", self.dose_params["amplitude"], 0.0, 50.0, res=0.01, feedback_key="Dose amplitude", unit_provider=lambda: self.dose_unit.get(), help_text="Peak variation added around base or center.")
+        self.dose_rows["period"] = self._create_scale_row(dose_section, "Period (min)", self.dose_params["period"], 1.0, 240.0, res=1.0, feedback_key="Dose period", unit="min")
+        self.dose_rows["phase"] = self._create_scale_row(dose_section, "Phase (deg)", self.dose_params["phase"], -180.0, 180.0, res=1.0, feedback_key="Dose phase", unit="deg")
+        self.dose_rows["start"] = self._create_scale_row(dose_section, "Start (unit/s)", self.dose_params["start"], 0.0, 50.0, res=0.01, feedback_key="Dose start", unit_provider=lambda: self.dose_unit.get())
+        self.dose_rows["slope"] = self._create_scale_row(dose_section, "Slope (unit/s/min)", self.dose_params["slope"], -5.0, 5.0, res=0.01, feedback_key="Dose slope", unit_provider=lambda: f"{self.dose_unit.get()}/min", help_text="Rate of dose-rate change per simulation minute.")
+        self.dose_rows["clamp_min"] = self._create_scale_row(dose_section, "Clamp min (unit/s)", self.dose_params["clamp_min"], 0.0, 50.0, res=0.01, feedback_key="Dose clamp min", unit_provider=lambda: self.dose_unit.get())
+        self.dose_rows["clamp_max"] = self._create_scale_row(dose_section, "Clamp max (unit/s)", self.dose_params["clamp_max"], 0.0, 50.0, res=0.01, feedback_key="Dose clamp max", unit_provider=lambda: self.dose_unit.get())
+        self.dose_rows["center"] = self._create_scale_row(dose_section, "Center (unit/s)", self.dose_params["center"], 0.0, 50.0, res=0.01, feedback_key="Dose center", unit_provider=lambda: self.dose_unit.get())
+        self.dose_rows["low"] = self._create_scale_row(dose_section, "Low level (unit/s)", self.dose_params["low"], 0.0, 50.0, res=0.005, feedback_key="Dose low", unit_provider=lambda: self.dose_unit.get())
+        self.dose_rows["high"] = self._create_scale_row(dose_section, "High level (unit/s)", self.dose_params["high"], 0.0, 50.0, res=0.005, feedback_key="Dose high", unit_provider=lambda: self.dose_unit.get())
+        self.dose_rows["duty"] = self._create_scale_row(dose_section, "Duty cycle", self.dose_params["duty"], 0.1, 0.9, res=0.01, feedback_key="Dose duty", unit="ratio", help_text="Controls low-vs-high duration for step and zigzag profiles.")
+        self.dose_rows["noise"] = self._create_scale_row(dose_section, "Relative noise (sigma)", self.dose_params["noise"], 0.0, 1.0, res=0.01, feedback_key="Dose noise", unit="fraction", help_text="Multiplicative random noise on the generated dose signal.")
 
-        self.dose_rows["base"] = self._create_scale_row(right, "Base (unit/s)", self.dose_params["base"], 0.0, 50.0, res=0.01, feedback_key="Dose base")
-        self.dose_rows["amplitude"] = self._create_scale_row(right, "Amplitude (unit/s)", self.dose_params["amplitude"], 0.0, 50.0, res=0.01, feedback_key="Dose amplitude")
-        self.dose_rows["period"] = self._create_scale_row(right, "Period (min)", self.dose_params["period"], 1.0, 240.0, res=1.0, feedback_key="Dose period")
-        self.dose_rows["phase"] = self._create_scale_row(right, "Phase (deg)", self.dose_params["phase"], -180.0, 180.0, res=1.0, feedback_key="Dose phase")
-        self.dose_rows["start"] = self._create_scale_row(right, "Start (unit/s)", self.dose_params["start"], 0.0, 50.0, res=0.01, feedback_key="Dose start")
-        self.dose_rows["slope"] = self._create_scale_row(right, "Slope (unit/s/min)", self.dose_params["slope"], -5.0, 5.0, res=0.01, feedback_key="Dose slope")
-        self.dose_rows["clamp_min"] = self._create_scale_row(right, "Clamp min (unit/s)", self.dose_params["clamp_min"], 0.0, 50.0, res=0.01, feedback_key="Dose clamp min")
-        self.dose_rows["clamp_max"] = self._create_scale_row(right, "Clamp max (unit/s)", self.dose_params["clamp_max"], 0.0, 50.0, res=0.01, feedback_key="Dose clamp max")
-        self.dose_rows["center"] = self._create_scale_row(right, "Center (unit/s)", self.dose_params["center"], 0.0, 50.0, res=0.01, feedback_key="Dose center")
-        self.dose_rows["low"] = self._create_scale_row(right, "Low level (unit/s)", self.dose_params["low"], 0.0, 50.0, res=0.005, feedback_key="Dose low")
-        self.dose_rows["high"] = self._create_scale_row(right, "High level (unit/s)", self.dose_params["high"], 0.0, 50.0, res=0.005, feedback_key="Dose high")
-        self.dose_rows["duty"] = self._create_scale_row(right, "Duty/symmetry", self.dose_params["duty"], 0.1, 0.9, res=0.01, feedback_key="Dose duty")
-        self.dose_rows["noise"] = self._create_scale_row(right, "Noise sigma (fraction)", self.dose_params["noise"], 0.0, 1.0, res=0.01, feedback_key="Dose noise")
-
-        palette_row = tk.Frame(right, bg=PANEL)
-        palette_row.pack(anchor="w", pady=(8, 0))
-        tk.Label(palette_row, text="Palette:", bg=PANEL, fg=TEXT).pack(side="left")
-        palette_box = ttk.Combobox(
-            palette_row,
-            textvariable=self.palette_name,
-            values=list(PALETTES.keys()),
-            width=16,
-            state="readonly",
-        )
-        palette_box.pack(side="left", padx=8)
-        palette_box.bind("<<ComboboxSelected>>", lambda _e: self._set_feedback(f"Palette -> {self.palette_name.get()}"))
-
-        artifact_panel = tk.Frame(body, bg=PANEL, highlightthickness=1, highlightbackground=GRID, padx=10, pady=10)
-        artifact_panel.pack(fill="x", padx=6, pady=(0, 6))
-
-        self._label(artifact_panel, "Artifacts (independent from dose profile)", fg=BLUE, bold=True).pack(anchor="w", pady=(0, 6))
+        artifact_shell, artifact_panel = self._create_collapsible_panel(body, "Artifacts (independent from dose profile)", expanded=False)
+        artifact_shell.pack(fill="x", padx=6, pady=(0, 6))
 
         artifact_top = tk.Frame(artifact_panel, bg=PANEL)
         artifact_top.pack(fill="x")
@@ -630,8 +910,18 @@ class TkDashboard:
             activeforeground=TEXT,
             command=lambda: self._set_feedback("SEE events -> ON" if self.see_enabled.get() else "SEE events -> OFF"),
         ).pack(anchor="w")
-        self._create_scale_row(left_controls, "SEE rate (/hr)", self.see_rate, 0.0, 20.0, res=0.5, feedback_key="SEE rate")
-        self._create_scale_row(left_controls, "SEE magnitude (Hz)", self.see_mag, 50.0, 5000.0, res=10.0, feedback_key="SEE mag")
+        self._create_scale_row(
+            left_controls,
+            "SEE rate (/hr)",
+            self.see_rate,
+            0.0,
+            20.0,
+            res=0.5,
+            feedback_key="SEE rate",
+            unit="/hr",
+            help_text="Average number of SEE events per hour when enabled.",
+        )
+        self._create_scale_row(left_controls, "SEE magnitude (Hz)", self.see_mag, 50.0, 5000.0, res=10.0, feedback_key="SEE mag", unit="Hz")
 
         tk.Checkbutton(
             left_controls,
@@ -644,7 +934,17 @@ class TkDashboard:
             activeforeground=TEXT,
             command=lambda: self._set_feedback("Readout errors -> ON" if self.readout_enabled.get() else "Readout errors -> OFF"),
         ).pack(anchor="w", pady=(6, 0))
-        self._create_scale_row(left_controls, "Readout error probability", self.readout_prob, 0.0, 0.05, res=0.0005, feedback_key="Readout p")
+        self._create_scale_row(
+            left_controls,
+            "Readout error probability",
+            self.readout_prob,
+            0.0,
+            0.05,
+            res=0.0005,
+            feedback_key="Readout p",
+            unit="fraction",
+            help_text="Probability of a readout fault on each update step.",
+        )
 
         right_targets = tk.Frame(artifact_top, bg=PANEL)
         right_targets.pack(side="left", fill="both", expand=True, padx=(18, 0))
@@ -740,14 +1040,42 @@ class TkDashboard:
     def _dose_scale(self) -> float:
         return 1.0 if self.dose_unit.get() == "Gy/s" else 1e-3
 
+    def _window_seconds_from_mode(self) -> float | None:
+        mode = self.graph_window_mode.get()
+        if mode == "Full":
+            return None
+        if mode == "2 h":
+            return 2.0 * 3600.0
+        if mode == "1 h":
+            return 1.0 * 3600.0
+        if mode == "30 min":
+            return 30.0 * 60.0
+        if mode == "10 min":
+            return 10.0 * 60.0
+
+        if self.rolling_view.get():
+            return 30.0 * 60.0
+
+        # Auto mode keeps a bounded window to avoid progressive lag as history grows.
+        speed = self.speed_value.get()
+        if speed < 80.0:
+            return 2.0 * 3600.0
+        if speed < 120.0:
+            return 90.0 * 60.0
+        if speed < 170.0:
+            return 45.0 * 60.0
+        return 20.0 * 60.0
+
     def _slice_indices(self) -> np.ndarray:
         if self.current_idx <= 0:
             return np.array([], dtype=int)
-        if not self.rolling_view.get():
+
+        window_sec = self._window_seconds_from_mode()
+        if window_sec is None:
             return np.arange(0, self.current_idx, dtype=int)
 
         latest_t = self.sim.time[self.current_idx - 1]
-        start_t = max(0.0, latest_t - 1800.0)
+        start_t = max(0.0, latest_t - window_sec)
         start_idx = int(np.searchsorted(self.sim.time, start_t))
         return np.arange(start_idx, self.current_idx, dtype=int)
 
@@ -774,7 +1102,7 @@ class TkDashboard:
     def _dose_gy_s(self, t_sec: float) -> float:
         params = {k: v.get() for k, v in self.dose_params.items()}
         value_display = self.profile.evaluate(self.dose_mode.get(), t_sec, params)
-        value_display = (value_display + self.dose_fine.get()) * self.dose_mag.get()
+        value_display = value_display * self.dose_mag.get() + self.dose_fine.get()
         value_display = max(0.0, value_display)
         if params["noise"] > 0.0:
             value_display *= max(0.0, 1.0 + np.random.normal(0.0, params["noise"]))
@@ -809,7 +1137,11 @@ class TkDashboard:
         kind: str,
         hide_recharge: bool = False,
         y_scale: float = 1.0,
+        max_source_points: int | None = None,
     ) -> list[dict]:
+        if max_source_points is not None and indices.size > max_source_points:
+            stride = max(1, indices.size // max_source_points)
+            indices = indices[::stride]
         x = self.sim.time[indices] / 3600.0 if indices.size else np.array([], dtype=float)
         out: list[dict] = []
         palette = PALETTES[self.palette_name.get()]
@@ -837,19 +1169,29 @@ class TkDashboard:
 
     def _refresh_graphs(self) -> None:
         indices = self._slice_indices()
+        line_budget = max(800, int(self.plot_point_budget.get()))
+        scatter_budget = max(400, line_budget // 2)
+        source_budget = max(1200, line_budget * 3)
+        for chart in (self.chart_ref, self.chart_raw, self.chart_dose, self.chart_temp):
+            chart.max_line_points = line_budget
+            chart.max_scatter_points = scatter_budget
 
-        self.chart_ref.set_series(self._series_for_sensor_map(indices, self.sim.ref_data, kind="scatter"))
-        self.chart_raw.set_series(self._series_for_sensor_map(indices, self.sim.raw_data, kind="scatter", hide_recharge=True))
+        self.chart_ref.set_series(self._series_for_sensor_map(indices, self.sim.ref_data, kind="scatter", max_source_points=source_budget))
+        self.chart_raw.set_series(self._series_for_sensor_map(indices, self.sim.raw_data, kind="scatter", hide_recharge=True, max_source_points=source_budget))
         dose_display_scale = 1.0 if self.dose_unit.get() == "Gy/s" else 1e3
         dose_display_unit = "Gy/s" if self.dose_unit.get() == "Gy/s" else "mGy/s"
         self.chart_dose.title = f"Dose Rate ({self.dose_mode.get().title()})"
         self.chart_dose.y_label = f"Dose rate ({dose_display_unit})"
         self.chart_dose.set_series(
-            self._series_for_sensor_map(indices, self.sim.dose_data, kind="line", y_scale=dose_display_scale)
+            self._series_for_sensor_map(indices, self.sim.dose_data, kind="line", y_scale=dose_display_scale, max_source_points=source_budget)
         )
 
-        x = self.sim.time[indices] / 3600.0 if indices.size else np.array([], dtype=float)
-        y_t = self.temp_hist[indices] if indices.size else np.array([], dtype=float)
+        temp_indices = indices
+        if temp_indices.size > source_budget:
+            stride = max(1, temp_indices.size // source_budget)
+            temp_indices = temp_indices[::stride]
+        x = self.sim.time[temp_indices] / 3600.0 if temp_indices.size else np.array([], dtype=float)
+        y_t = self.temp_hist[temp_indices] if temp_indices.size else np.array([], dtype=float)
         self.chart_temp.set_series([
             {"x": x, "y": y_t, "color": PALETTES[self.palette_name.get()]["temperature"], "kind": "line"}
         ])
@@ -859,14 +1201,14 @@ class TkDashboard:
         latest_dose_s1 = self._latest_finite(self.sim.dose_data[SENSOR_CONFIGS[0].name][: self.current_idx])
 
         raw_txt = _fmt_num(latest_raw_s1) if np.isfinite(latest_raw_s1) else "n/a"
-        dose_txt = _fmt_num(latest_dose_s1) if np.isfinite(latest_dose_s1) else "n/a"
+        dose_txt = _fmt_num(latest_dose_s1 * dose_display_scale) if np.isfinite(latest_dose_s1) else "n/a"
 
         self.summary_label.configure(
             text=(
                 f"state: {'running' if self.running else 'stopped'}\n"
                 f"time: {time_h:.2f} h  speed: {self.speed_value.get():.1f}x  palette: {self.palette_name.get()}\n"
-                f"temp mode: {self.temp_mode.get()}  dose mode: {self.dose_mode.get()}  dose unit: {self.dose_unit.get()}\n"
-                f"S1 raw latest: {raw_txt} Hz  S1 dose latest: {dose_txt} Gy/s\n"
+                f"temp mode: {self.temp_mode.get()}  dose mode: {self.dose_mode.get()}  dose unit: {self.dose_unit.get()}  view: {self.graph_window_mode.get()} ({'follow latest' if self.rolling_view.get() else 'standard'})\n"
+                f"S1 raw latest: {raw_txt} Hz  S1 dose latest: {dose_txt} {dose_display_unit}\n"
                 f"SEE: {'ON' if self.see_enabled.get() else 'OFF'} [{self._target_list(self.sim.see_targets)}]  "
                 f"Readout: {'ON' if self.readout_enabled.get() else 'OFF'} [{self._target_list(self.sim.readout_targets)}]"
             )
