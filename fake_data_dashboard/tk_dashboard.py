@@ -24,19 +24,7 @@ def _fmt_num(value: float) -> str:
     return f"{value:.3e}"
 
 
-def dose_unit_to_gy_scale(unit: str) -> float:
-    """Return scale factor from selected display unit to Gy/s."""
-    return 1.0 if unit == "Gy/s" else 1e-3
-
-
-def dose_display_scale_for_unit(unit: str) -> float:
-    """Return scale factor from internal Gy/s to selected display unit."""
-    return 1.0 if unit == "Gy/s" else 1e3
-
-
-def dose_unit_change_factor(old_unit: str, new_unit: str) -> float:
-    """Return multiplier for unit-typed dose controls when switching display unit."""
-    return dose_unit_to_gy_scale(old_unit) / dose_unit_to_gy_scale(new_unit)
+DOSE_UNIT = "Gy/s"
 
 
 def dose_magnitude_factor(exponent: float) -> float:
@@ -291,8 +279,6 @@ class TkDashboard:
 
         self.temp_mode = tk.StringVar(value="constant")
         self.dose_mode = tk.StringVar(value="constant")
-        self.dose_unit = tk.StringVar(value="Gy/s")
-        self._last_dose_unit = "Gy/s"
         self.dose_fine = tk.DoubleVar(value=0.0)
         self.dose_magnitude_exp = tk.DoubleVar(value=0.0)
         self.recon_spacing_sec = tk.DoubleVar(value=float(self.sim.cfg.dt))
@@ -340,7 +326,6 @@ class TkDashboard:
 
         self.temp_rows: Dict[str, tk.Frame] = {}
         self.dose_rows: Dict[str, tk.Frame] = {}
-        self._row_refreshers: list[Callable[[], None]] = []
 
         self.chart_ref: LineChartCanvas
         self.chart_raw: LineChartCanvas
@@ -403,7 +388,6 @@ class TkDashboard:
             value_lbl.configure(text=_fmt_with_unit(var.get()))
 
         _refresh_value_label()
-        self._row_refreshers.append(_refresh_value_label)
 
         def on_change(_value: str) -> None:
             _refresh_value_label()
@@ -429,10 +413,6 @@ class TkDashboard:
         if help_text:
             tk.Label(row, text=help_text, bg=PANEL, fg="#9AA4B2", font=("Segoe UI", 8)).pack(anchor="w", pady=(0, 1))
         return row
-
-    def _refresh_row_value_labels(self) -> None:
-        for refresh in self._row_refreshers:
-            refresh()
 
     def _create_collapsible_panel(
         self,
@@ -543,19 +523,6 @@ class TkDashboard:
             self.legend_temp_label.configure(fg=palette["temperature"])
         if not self.running:
             self._refresh_graphs()
-
-    def _on_dose_unit_changed(self) -> None:
-        if self.dose_unit.get() != "Gy/s":
-            self.dose_unit.set("Gy/s")
-        old_unit = self._last_dose_unit
-        new_unit = self.dose_unit.get()
-        if old_unit == new_unit:
-            return
-
-        self._last_dose_unit = new_unit
-        self._refresh_row_value_labels()
-        self._set_feedback(f"Dose unit -> {new_unit} (unit meaning changed)")
-        self._refresh_graphs()
 
     def _on_graph_window_changed(self) -> None:
         if self.graph_window_mode.get() != "Auto" and self.rolling_view.get():
@@ -1161,7 +1128,7 @@ class TkDashboard:
                 row.pack_forget()
 
     def _dose_scale(self) -> float:
-        return dose_unit_to_gy_scale(self.dose_unit.get())
+        return 1.0
 
     def _window_seconds_from_mode(self) -> float | None:
         mode = self.graph_window_mode.get()
@@ -1243,7 +1210,7 @@ class TkDashboard:
 
     def _dose_explain_snapshot(self, t_sec: float) -> dict[str, str]:
         params = {k: v.get() for k, v in self.dose_params.items()}
-        unit = self.dose_unit.get()
+        unit = DOSE_UNIT
         scale = self._dose_scale()
         profile_display = float(self.profile.evaluate(self.dose_mode.get(), t_sec, params))
         trim = float(self.dose_fine.get())
@@ -1377,8 +1344,8 @@ class TkDashboard:
 
         self.chart_ref.set_series(self._series_for_sensor_map(indices, self.sim.ref_data, kind="scatter", y_scale=1e-3, max_source_points=source_budget))
         self.chart_raw.set_series(self._series_for_sensor_map(indices, self.sim.raw_data, kind="scatter", hide_recharge=True, y_scale=1e-3, max_source_points=source_budget))
-        dose_display_scale = dose_display_scale_for_unit(self.dose_unit.get())
-        dose_display_unit = "Gy/s" if self.dose_unit.get() == "Gy/s" else "mGy/s"
+        dose_display_scale = 1.0
+        dose_display_unit = DOSE_UNIT
         self.chart_dose.title = f"Dose Rate ({self.dose_mode.get().title()})"
         self.chart_dose.y_label = f"Dose rate ({dose_display_unit})"
         self.chart_dose.set_series(
@@ -1419,7 +1386,7 @@ class TkDashboard:
             text=(
                 f"state: {'running' if self.running else 'stopped'}\n"
                 f"time: {time_h:.2f} h  speed: {self.speed_value.get():.1f}x  palette: {self.palette_name.get()}\n"
-                f"temp mode: {self.temp_mode.get()}  dose mode: {self.dose_mode.get()}  dose unit: {self.dose_unit.get()}\n"
+                f"temp mode: {self.temp_mode.get()}  dose mode: {self.dose_mode.get()}  dose unit: {DOSE_UNIT} (fixed)\n"
                 f"view: {self.graph_window_mode.get()} ({'follow latest' if self.rolling_view.get() else 'standard'})\n"
                 f"S1 raw latest: {raw_txt} kHz  S1 dose latest: {dose_txt} {dose_display_unit}\n"
                 f"SEE: {'ON' if self.see_enabled.get() else 'OFF'} [{self._target_list(self.sim.see_targets)}]  "
