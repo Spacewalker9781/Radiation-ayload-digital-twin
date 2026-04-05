@@ -20,6 +20,32 @@ class SensorState:
         self.last_dose = np.nan
         self.window = np.full(window_size, np.nan, dtype=float)
         self.window_idx = 0
+        self.freq_hist = np.full(4096, np.nan, dtype=float)
+        self.freq_hist_idx = 0
+        self.freq_hist_count = 0
+
+    def resize_window(self, window_size: int) -> None:
+        """Resize moving average window while preserving latest finite samples."""
+        window_size = max(1, int(window_size))
+        finite = self.window[np.isfinite(self.window)]
+        keep = finite[-window_size:] if finite.size else np.array([], dtype=float)
+        self.window = np.full(window_size, np.nan, dtype=float)
+        if keep.size:
+            self.window[: keep.size] = keep
+        self.window_idx = int(keep.size % window_size)
+
+    def push_true_freq(self, value: float) -> None:
+        """Push one true-frequency sample into circular history."""
+        self.freq_hist[self.freq_hist_idx % len(self.freq_hist)] = value
+        self.freq_hist_idx += 1
+        self.freq_hist_count = min(len(self.freq_hist), self.freq_hist_count + 1)
+
+    def freq_steps_ago(self, steps: int) -> float:
+        """Return true-frequency value from N steps ago if available."""
+        if steps < 0 or self.freq_hist_count <= steps:
+            return np.nan
+        idx = (self.freq_hist_idx - 1 - steps) % len(self.freq_hist)
+        return float(self.freq_hist[idx])
 
     def append_dose(self, value: float) -> None:
         """Append one dose estimate to the moving average window."""
@@ -51,8 +77,19 @@ class DosimeterSimulator:
         self.readout_enabled = False
         self.readout_prob = 0.0
         self.readout_targets: Dict[str, bool] = {s.name: True for s in sensors}
+        self.reconstruction_spacing_steps = 1
+        self.reconstruction_window_points = max(1, int(cfg.moving_avg_window))
 
         self._allocate()
+
+    def set_reconstruction_params(self, *, spacing_steps: int, window_points: int) -> None:
+        """Update reconstruction spacing/window and reconfigure per-sensor state."""
+        self.reconstruction_spacing_steps = max(1, int(spacing_steps))
+        new_window = max(1, int(window_points))
+        if new_window != self.reconstruction_window_points:
+            self.reconstruction_window_points = new_window
+            for st in self.state.values():
+                st.resize_window(new_window)
 
     def _allocate(self) -> None:
         n = len(self.time)
@@ -60,7 +97,7 @@ class DosimeterSimulator:
         self.ref_data = {s.name: np.full(n, np.nan) for s in self.sensors}
         self.dose_data = {s.name: np.full(n, np.nan) for s in self.sensors}
         self.cuml_data = {s.name: np.full(n, np.nan) for s in self.sensors}
-        self.state = {s.name: SensorState(s, self.cfg.moving_avg_window) for s in self.sensors}
+        self.state = {s.name: SensorState(s, self.reconstruction_window_points) for s in self.sensors}
 
     def reset(self) -> None:
         """Reset all sampled outputs and internal sensor states."""
@@ -95,6 +132,7 @@ class DosimeterSimulator:
                 self.dose_data[sensor.name][index] = st.last_dose
                 self.cuml_data[sensor.name][index] = prev_c + inc
                 st.append_dose(np.nan)
+                st.push_true_freq(np.nan)
                 st.recharge_steps -= 1
                 if st.recharge_steps == 0:
                     st.freq = cfg.max_freq - temp_shift
@@ -106,6 +144,7 @@ class DosimeterSimulator:
                 self.dose_data[sensor.name][index] = st.last_dose
                 self.cuml_data[sensor.name][index] = prev_c + inc
                 st.append_dose(np.nan)
+                st.push_true_freq(np.nan)
                 st.just_recharged = False
                 st.freq = cfg.max_freq - temp_shift
                 continue
@@ -133,8 +172,14 @@ class DosimeterSimulator:
 
             self.raw_data[sensor.name][index] = raw_freq
             st.freq = new_true
+            st.push_true_freq(new_true)
 
-            dose_raw = -((new_true - prev_true) / cfg.dt) / rad_sens
+            prev_for_recon = st.freq_steps_ago(self.reconstruction_spacing_steps)
+            if np.isfinite(prev_for_recon):
+                dt_eff = cfg.dt * self.reconstruction_spacing_steps
+                dose_raw = -((new_true - prev_for_recon) / dt_eff) / rad_sens
+            else:
+                dose_raw = np.nan
             st.append_dose(dose_raw)
             smoothed = st.smoothed_dose()
             if np.isfinite(smoothed):
