@@ -11,13 +11,7 @@ def main() -> None:
     """Create simulator and launch dashboard UI."""
     cfg = SimConfig()
     simulator = DosimeterSimulator(cfg, SENSOR_CONFIGS)
-    try:
-        TkDashboard(simulator).run()
-    except Exception:
-        # Fallback keeps the existing matplotlib UI available if Tk is unavailable.
-        from .dashboard import Dashboard
-
-        Dashboard(simulator).run()
+    TkDashboard(simulator).run()
 
 
 if __name__ == "__main__":
