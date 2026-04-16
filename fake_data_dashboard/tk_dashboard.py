@@ -10,6 +10,17 @@ from typing import Callable, Dict
 import numpy as np
 
 from .config import BG, BLUE, GRID, PALETTES, PANEL, SENSOR_CONFIGS, TEXT
+from .plotting.dose_display import (
+    DOSE_UNIT,
+    displayed_reconstruction_uncertainties,
+    dose_magnitude_display,
+    dose_magnitude_factor,
+    format_dose_readout,
+    format_reconstructed_readout,
+    format_dose_with_si,
+    latest_displayed_reconstructed_values,
+    latest_finite_value,
+)
 from .simulation.dosimeter import DosimeterSimulator
 from .simulation.profiles import ProfileEngine
 
@@ -22,72 +33,6 @@ def _fmt_num(value: float) -> str:
     if abs(value) >= 1:
         return f"{value:,.3f}"
     return f"{value:.3e}"
-
-
-DOSE_UNIT = "Gy/s"
-
-DOSE_PREFIXES: list[tuple[int, str]] = [
-    (-9, "n"),
-    (-6, "u"),
-    (-3, "m"),
-    (-2, "c"),
-    (-1, "d"),
-    (0, ""),
-    (1, "da"),
-    (2, "h"),
-    (3, "k"),
-    (6, "M"),
-]
-
-
-def dose_magnitude_factor(exponent: float) -> float:
-    """Return explicit order-of-magnitude multiplier for dose display controls."""
-    return 10.0 ** float(exponent)
-
-
-def _dose_prefixed_unit(exponent: float) -> str:
-    """Return prefixed dose unit label for exact SI steps, else empty string."""
-    exp = int(round(exponent))
-    for candidate_exp, prefix in DOSE_PREFIXES:
-        if candidate_exp == exp:
-            return f"{prefix}{DOSE_UNIT}" if prefix else DOSE_UNIT
-    return ""
-
-
-def _compact_decimal(value: float) -> str:
-    """Format with few decimals and strip trailing zeros."""
-    abs_value = abs(value)
-    if abs_value >= 100.0:
-        digits = 0
-    elif abs_value >= 10.0:
-        digits = 1
-    elif abs_value >= 1.0:
-        digits = 2
-    else:
-        digits = 3
-    text = f"{value:.{digits}f}".rstrip("0").rstrip(".")
-    return text if text else "0"
-
-
-def _format_dose_with_si(value_gy_s: float, unit_suffix: str = "") -> str:
-    """Format Gy/s values using SI prefixes from nano up to mega."""
-    magnitude = abs(value_gy_s)
-    if magnitude == 0.0:
-        return f"0 {DOSE_UNIT}{unit_suffix}"
-
-    selected_exp, selected_prefix = DOSE_PREFIXES[0]
-    for exp, prefix in DOSE_PREFIXES:
-        if magnitude >= 10.0 ** exp:
-            selected_exp, selected_prefix = exp, prefix
-
-    scaled = value_gy_s / (10.0 ** selected_exp)
-    unit = f"{selected_prefix}{DOSE_UNIT}{unit_suffix}" if selected_prefix else f"{DOSE_UNIT}{unit_suffix}"
-    return f"{_compact_decimal(scaled)} {unit}"
-
-def _dose_magnitude_display(value: float) -> str:
-    """Format magnitude slider in SI unit terms."""
-    exp = int(round(value))
-    return _format_dose_with_si(dose_magnitude_factor(exp))
 
 
 class LineChartCanvas(tk.Canvas):
@@ -689,25 +634,7 @@ class TkDashboard:
             length=220,
             command=lambda _v: self._set_feedback(f"Simulation speed -> {self.speed_value.get():.1f}x realtime"),
         ).pack(side="left", padx=(6, 12))
-        tk.Label(
-            toolbar,
-            text="Higher values advance simulation time faster per update.",
-            bg=PANEL,
-            fg="#9AA4B2",
-            font=("Segoe UI", 8),
-        ).pack(side="left", padx=(0, 8))
-
-        tk.Checkbutton(
-            toolbar,
-            text="Follow Latest (30 min)",
-            variable=self.rolling_view,
-            bg=PANEL,
-            fg=TEXT,
-            selectcolor=PANEL,
-            activebackground=PANEL,
-            activeforeground=TEXT,
-            command=self._on_follow_latest_changed,
-        ).pack(side="left")
+  
 
         graph_ctrl = tk.Frame(toolbar, bg=PANEL)
         graph_ctrl.pack(side="left", padx=(12, 0))
@@ -723,17 +650,6 @@ class TkDashboard:
         window_box.pack(side="left", padx=(0, 8))
         window_box.bind("<<ComboboxSelected>>", lambda _e: self._on_graph_window_changed())
 
-        tk.Label(graph_ctrl, text="Quality", bg=PANEL, fg=TEXT, font=("Segoe UI", 9)).pack(side="left", padx=(0, 4))
-        quality_box = ttk.Combobox(
-            graph_ctrl,
-            textvariable=self.plot_quality,
-            values=["Fast", "Balanced", "Detail"],
-            width=9,
-            state="readonly",
-        )
-        quality_box.pack(side="left", padx=(0, 8))
-        quality_box.bind("<<ComboboxSelected>>", lambda _e: self._on_plot_quality_changed())
-
         tk.Label(graph_ctrl, text="Time labels", bg=PANEL, fg=TEXT, font=("Segoe UI", 9)).pack(side="left", padx=(0, 4))
         time_label_box = ttk.Combobox(
             graph_ctrl,
@@ -745,16 +661,27 @@ class TkDashboard:
         time_label_box.pack(side="left", padx=(0, 8))
         time_label_box.bind("<<ComboboxSelected>>", lambda _e: self._on_time_label_precision_changed())
 
+        tk.Label(graph_ctrl, text="Quality", bg=PANEL, fg=TEXT, font=("Segoe UI", 9)).pack(side="left", padx=(0, 4))
+        quality_box_top = ttk.Combobox(
+            graph_ctrl,
+            textvariable=self.plot_quality,
+            values=["Fast", "Balanced", "Detail"],
+            width=9,
+            state="readonly",
+        )
+        quality_box_top.pack(side="left", padx=(0, 8))
+        quality_box_top.bind("<<ComboboxSelected>>", lambda _e: self._on_plot_quality_changed())
+
         tk.Label(graph_ctrl, text="Palette", bg=PANEL, fg=TEXT, font=("Segoe UI", 9)).pack(side="left", padx=(0, 4))
-        palette_box = ttk.Combobox(
+        palette_box_top = ttk.Combobox(
             graph_ctrl,
             textvariable=self.palette_name,
             values=list(PALETTES.keys()),
             width=10,
             state="readonly",
         )
-        palette_box.pack(side="left")
-        palette_box.bind(
+        palette_box_top.pack(side="left")
+        palette_box_top.bind(
             "<<ComboboxSelected>>",
             lambda _e: (self._set_feedback(f"Palette -> {self.palette_name.get()}"), self._refresh_palette_visuals()),
         )
@@ -913,6 +840,38 @@ class TkDashboard:
             help_text="Sensor noise standard deviation applied to all channels.",
         )
 
+        graph_display = tk.Frame(sim_section, bg=PANEL)
+        graph_display.pack(fill="x", pady=(6, 6))
+        tk.Label(graph_display, text="Graph display", bg=PANEL, fg=BLUE, font=("Segoe UI", 9, "bold")).pack(anchor="w")
+
+        graph_row = tk.Frame(graph_display, bg=PANEL)
+        graph_row.pack(fill="x", pady=(4, 0))
+
+        tk.Label(graph_row, text="Quality", bg=PANEL, fg=TEXT, font=("Segoe UI", 9)).pack(side="left", padx=(0, 4))
+        quality_box = ttk.Combobox(
+            graph_row,
+            textvariable=self.plot_quality,
+            values=["Fast", "Balanced", "Detail"],
+            width=9,
+            state="readonly",
+        )
+        quality_box.pack(side="left", padx=(0, 10))
+        quality_box.bind("<<ComboboxSelected>>", lambda _e: self._on_plot_quality_changed())
+
+        tk.Label(graph_row, text="Palette", bg=PANEL, fg=TEXT, font=("Segoe UI", 9)).pack(side="left", padx=(0, 4))
+        palette_box = ttk.Combobox(
+            graph_row,
+            textvariable=self.palette_name,
+            values=list(PALETTES.keys()),
+            width=12,
+            state="readonly",
+        )
+        palette_box.pack(side="left")
+        palette_box.bind(
+            "<<ComboboxSelected>>",
+            lambda _e: (self._set_feedback(f"Palette -> {self.palette_name.get()}"), self._refresh_palette_visuals()),
+        )
+
         sensors_shell, sensors_section = self._create_collapsible_panel(left, "Sensor Parameters", expanded=True, padx=0, pady=0)
         sensors_shell.pack(fill="x", pady=(8, 0))
         for sensor in SENSOR_CONFIGS:
@@ -1021,7 +980,7 @@ class TkDashboard:
             res=0.01,
             feedback_key="Dose base",
             help_text="Baseline dose rate before profile shaping.",
-            value_formatter=_format_dose_with_si,
+            value_formatter=format_dose_with_si,
         )
         self._create_scale_row(
             dose_section,
@@ -1033,7 +992,7 @@ class TkDashboard:
             feedback_key="Dose magnitude",
             unit="",
             help_text="Final multiplier applied after profile and trim, as 10^x.",
-            value_formatter=_dose_magnitude_display,
+            value_formatter=dose_magnitude_display,
         )
         self.dose_rows["noise"] = self._create_scale_row(dose_section, "Relative noise (sigma)", self.dose_params["noise"], 0.0, 1.0, res=0.01, feedback_key="Dose noise", unit="fraction", help_text="Multiplicative random noise on the generated dose signal.")
 
@@ -1046,7 +1005,7 @@ class TkDashboard:
             res=0.01,
             feedback_key="Dose amplitude",
             help_text="Peak variation added around base or center.",
-            value_formatter=_format_dose_with_si,
+            value_formatter=format_dose_with_si,
         )
         self.dose_rows["period"] = self._create_scale_row(dose_section, "Period (min)", self.dose_params["period"], 1.0, 240.0, res=1.0, feedback_key="Dose period", unit="min")
         self.dose_rows["phase"] = self._create_scale_row(dose_section, "Phase (deg)", self.dose_params["phase"], -180.0, 180.0, res=1.0, feedback_key="Dose phase", unit="deg")
@@ -1058,7 +1017,7 @@ class TkDashboard:
             50.0,
             res=0.01,
             feedback_key="Dose start",
-            value_formatter=_format_dose_with_si,
+            value_formatter=format_dose_with_si,
         )
         self.dose_rows["slope"] = self._create_scale_row(
             dose_section,
@@ -1069,7 +1028,7 @@ class TkDashboard:
             res=0.01,
             feedback_key="Dose slope",
             help_text="Rate of dose-rate change per simulation minute.",
-            value_formatter=lambda value: _format_dose_with_si(value, "/min"),
+            value_formatter=lambda value: format_dose_with_si(value, "/min"),
         )
         self.dose_rows["clamp_min"] = self._create_scale_row(
             dose_section,
@@ -1079,7 +1038,7 @@ class TkDashboard:
             50.0,
             res=0.01,
             feedback_key="Dose clamp min",
-            value_formatter=_format_dose_with_si,
+            value_formatter=format_dose_with_si,
         )
         self.dose_rows["clamp_max"] = self._create_scale_row(
             dose_section,
@@ -1089,7 +1048,7 @@ class TkDashboard:
             50.0,
             res=0.01,
             feedback_key="Dose clamp max",
-            value_formatter=_format_dose_with_si,
+            value_formatter=format_dose_with_si,
         )
         self.dose_rows["center"] = self._create_scale_row(
             dose_section,
@@ -1099,7 +1058,7 @@ class TkDashboard:
             50.0,
             res=0.01,
             feedback_key="Dose center",
-            value_formatter=_format_dose_with_si,
+            value_formatter=format_dose_with_si,
         )
         self.dose_rows["low"] = self._create_scale_row(
             dose_section,
@@ -1109,7 +1068,7 @@ class TkDashboard:
             50.0,
             res=0.005,
             feedback_key="Dose low",
-            value_formatter=_format_dose_with_si,
+            value_formatter=format_dose_with_si,
         )
         self.dose_rows["high"] = self._create_scale_row(
             dose_section,
@@ -1119,7 +1078,7 @@ class TkDashboard:
             50.0,
             res=0.005,
             feedback_key="Dose high",
-            value_formatter=_format_dose_with_si,
+            value_formatter=format_dose_with_si,
         )
         self.dose_rows["duty"] = self._create_scale_row(dose_section, "Duty cycle", self.dose_params["duty"], 0.1, 0.9, res=0.01, feedback_key="Dose duty", unit="ratio", help_text="Controls low-vs-high duration for step and zigzag profiles.")
 
@@ -1402,12 +1361,12 @@ class TkDashboard:
 
         return {
             "formula": formula,
-            "profile": f"profile: {_format_dose_with_si(profile_display)}",
-            "trim": f"trim: {_format_dose_with_si(trim)}",
+            "profile": f"profile: {format_dose_with_si(profile_display)}",
+            "trim": f"trim: {format_dose_with_si(trim)}",
             "magnitude": f"magnitude: 10^{int(round(self.dose_magnitude_exp.get()))}",
-            "final": f"final (display): {_format_dose_with_si(final_display)}    pre-clamp: {_format_dose_with_si(pre_clamp)}",
+            "final": f"final (display): {format_dose_with_si(final_display)}    pre-clamp: {format_dose_with_si(pre_clamp)}",
             "converted": (
-                f"converted: {_format_dose_with_si(final_gy_s)}    noise sigma: {noise_sigma:.3g} (relative)    "
+                f"converted: {format_dose_with_si(final_gy_s)}    noise sigma: {noise_sigma:.3g} (relative)    "
                 f"mag: 10^{int(round(self.dose_magnitude_exp.get()))}    recon: {self.recon_spacing_sec.get():.3g}s, {int(round(self.recon_window_points.get()))} pts"
             ),
         }
@@ -1494,20 +1453,6 @@ class TkDashboard:
         return out
 
     @staticmethod
-    def _latest_finite(values: np.ndarray) -> float:
-        finite = values[np.isfinite(values)]
-        if finite.size == 0:
-            return float("nan")
-        return float(finite[-1])
-
-    @staticmethod
-    def _format_dose_graph_value(value: float) -> str:
-        """Format dose readout without scientific notation, using SI prefixes."""
-        if not np.isfinite(value):
-            return "n/a"
-        return _format_dose_with_si(value)
-
-    @staticmethod
     def _target_list(targets: Dict[str, bool]) -> str:
         enabled = [name for name, on in targets.items() if on]
         return ",".join(enabled) if enabled else "none"
@@ -1552,26 +1497,29 @@ class TkDashboard:
         ])
 
         time_h = self.sim.time[self.current_idx - 1] / 3600.0 if self.current_idx > 0 else 0.0
-        latest_raw_s1 = self._latest_finite(self.sim.raw_data[SENSOR_CONFIGS[0].name][: self.current_idx])
-        latest_dose_s1 = self._latest_finite(self.sim.dose_data[SENSOR_CONFIGS[0].name][: self.current_idx])
-        latest_temp = self._latest_finite(self.temp_hist[: self.current_idx])
-        latest_input_dose = self._latest_finite(self.dose_input_hist[: self.current_idx])
+        latest_raw_s1 = latest_finite_value(self.sim.raw_data[SENSOR_CONFIGS[0].name][: self.current_idx])
+        latest_temp = latest_finite_value(self.temp_hist[: self.current_idx])
+        latest_input_dose = latest_finite_value(self.dose_input_hist[: self.current_idx])
 
         displayed_dose_series = self.chart_dose.series
-        recon_parts: list[str] = []
-        for sensor, series in zip(SENSOR_CONFIGS, displayed_dose_series):
-            latest_recon = self._latest_finite(series["y"])
-            recon_parts.append(f"{sensor.name}={self._format_dose_graph_value(latest_recon)}")
-
-        plotted_s1_dose = self._latest_finite(displayed_dose_series[0]["y"]) if displayed_dose_series else float("nan")
+        sensor_names = [sensor.name for sensor in SENSOR_CONFIGS]
+        latest_reconstructed = latest_displayed_reconstructed_values(displayed_dose_series, sensor_names)
+        uncertainty_tail_points = max(2, int(round(self.recon_window_points.get())))
+        uncertainties = displayed_reconstruction_uncertainties(
+            displayed_dose_series,
+            sensor_names,
+            tail_points=uncertainty_tail_points,
+        )
+        recon_text = format_reconstructed_readout(latest_reconstructed, uncertainties, sensor_names)
+        plotted_s1_dose = latest_reconstructed.get(SENSOR_CONFIGS[0].name, float("nan"))
 
         raw_txt = _fmt_num(latest_raw_s1 * 1e-3) if np.isfinite(latest_raw_s1) else "n/a"
-        dose_txt = self._format_dose_graph_value(plotted_s1_dose)
+        dose_txt = format_dose_readout(plotted_s1_dose)
         current_temp_txt = _fmt_num(latest_temp) if np.isfinite(latest_temp) else "n/a"
-        current_dose_txt = _format_dose_with_si(latest_input_dose * dose_display_scale) if np.isfinite(latest_input_dose) else "n/a"
+        current_dose_txt = format_dose_readout(latest_input_dose * dose_display_scale)
         self.graph_current_temp_text.set(f"Current temperature: {current_temp_txt} degC")
         self.graph_current_dose_text.set(f"Current dose rate: {current_dose_txt}")
-        self.graph_recon_text.set(f"Reconstructed: {'  '.join(recon_parts)}")
+        self.graph_recon_text.set(recon_text)
         t_for_explain = float(self.sim.time[self.current_idx - 1]) if self.current_idx > 0 else 0.0
         explain = self._dose_explain_snapshot(t_for_explain)
         self.dose_explain_formula.set(explain["formula"])
