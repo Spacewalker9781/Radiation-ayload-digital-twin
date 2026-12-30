@@ -31,6 +31,34 @@ SENSOR_CONFIGS = [
 ]
 
 
+MEASURED_SAMPLE_NOISE_HZ = 34.0
+MEASURED_SAMPLE_INTERVAL_S = 0.266
+LONG_RUN_DT_S = 60.0
+LUNAR_DOSE_RATE_GY_S = 13.2e-6 / 3600.0
+
+# Sensitivity in Hz/Gy for all channels; None keeps the value of each sensor in SENSOR_CONFIGS.
+# Measured values: Co-60 in the linear range after about 61 Gy, and the mean of eight fresh channels at CHARM.
+NOMINAL_PRESET = "Nominal"
+SENSITIVITY_PRESETS: dict[str, float | None] = {
+    NOMINAL_PRESET: None,
+    "Measured, irradiated": 36_200.0,
+    "Measured, fresh": 66_300.0,
+}
+
+
+def measured_noise_std(dt: float) -> float:
+    """Return the measured readout noise (Hz) for one simulation step, averaged over the step."""
+    return MEASURED_SAMPLE_NOISE_HZ * min(1.0, (MEASURED_SAMPLE_INTERVAL_S / dt) ** 0.5)
+
+
+def long_run_config(days: float) -> SimConfig:
+    """Return a configuration with 1 min steps for simulations of days to weeks."""
+    if days <= 0:
+        raise ValueError("days must be positive")
+    noise = measured_noise_std(LONG_RUN_DT_S)
+    return SimConfig(dt=LONG_RUN_DT_S, t_total=days * 86_400.0, noise_std=noise, temp_noise_std=noise)
+
+
 PALETTES = {
     "Default": {
         "sensors": ["#4FC3F7", "#AED581", "#FFB74D", "#F06292"],

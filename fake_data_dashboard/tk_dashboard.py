@@ -9,7 +9,20 @@ from typing import Callable, Dict
 
 import numpy as np
 
-from .config import BG, BLUE, GRID, PALETTES, PANEL, SENSOR_CONFIGS, TEXT
+from .config import (
+    BG,
+    BLUE,
+    GRID,
+    LUNAR_DOSE_RATE_GY_S,
+    NOMINAL_PRESET,
+    PALETTES,
+    PANEL,
+    SENSITIVITY_PRESETS,
+    SENSOR_CONFIGS,
+    TEXT,
+    SimConfig,
+    measured_noise_std,
+)
 from .plotting.dose_display import (
     DOSE_UNIT,
     displayed_reconstruction_uncertainties,
@@ -43,6 +56,7 @@ class LineChartCanvas(tk.Canvas):
         self.title = title
         self.y_label = y_label
         self.time_label_mode = "Auto"
+        self.ignore_outliers = False
         self.series: list[dict] = []
         self.max_line_points = 2200
         self.max_scatter_points = 1100
@@ -93,8 +107,12 @@ class LineChartCanvas(tk.Canvas):
 
         xmin = float(np.min(x))
         xmax = float(np.max(x))
-        ymin = float(np.min(y))
-        ymax = float(np.max(y))
+        if self.ignore_outliers:
+            # The first averages contain few points; do not let them set the scale.
+            ymin, ymax = (float(v) for v in np.percentile(y, [0.5, 99.5]))
+        else:
+            ymin = float(np.min(y))
+            ymax = float(np.max(y))
 
         if xmax <= xmin:
             xmax = xmin + 1e-6
@@ -203,7 +221,7 @@ class LineChartCanvas(tk.Canvas):
             return left + (values - xmin) / (xmax - xmin) * pw
 
         def map_y(values: np.ndarray) -> np.ndarray:
-            return top + (1.0 - (values - ymin) / (ymax - ymin)) * ph
+            return top + (1.0 - (np.clip(values, ymin, ymax) - ymin) / (ymax - ymin)) * ph
 
         for item in self.series:
             xs = item["x"]
@@ -278,8 +296,14 @@ class TkDashboard:
         self.rolling_view = tk.BooleanVar(value=False)
         self.base_temp_coeff_hz_per_c = abs(self.sim.cfg.temp_coeff_hz_per_c)
 
-        self.speed_value = tk.DoubleVar(value=50.0)
-        self.noise_value = tk.DoubleVar(value=150.0)
+        # Long runs use larger steps; scale the playback speed so that they play as smoothly as short ones.
+        self.long_run = self.sim.cfg.dt > 1.0
+        self.speed_scale = max(1.0, round(self.sim.cfg.dt / SimConfig.dt))
+        self.speed_value = tk.DoubleVar(value=50.0 * self.speed_scale)
+        self.noise_value = tk.DoubleVar(value=self.sim.cfg.noise_std)
+        self.sensitivity_preset = tk.StringVar(value=NOMINAL_PRESET)
+        self.drift_enabled = tk.BooleanVar(value=False)
+        self.drift_scale = tk.DoubleVar(value=self.sim.drift_scale)
 
         self.see_enabled = tk.BooleanVar(value=False)
         self.see_rate = tk.DoubleVar(value=2.0)
@@ -336,6 +360,15 @@ class TkDashboard:
             s.name: tk.DoubleVar(value=self.base_temp_coeff_hz_per_c * s.temperature_sensitivity)
             for s in SENSOR_CONFIGS
         }
+
+        if self.long_run:
+            # Start at the lunar background, the case long runs are meant for.
+            self.dose_magnitude_exp.set(-9.0)
+            self.dose_params["base"].set(LUNAR_DOSE_RATE_GY_S * 1e9)
+            self.sensitivity_preset.set("Measured, irradiated")
+            for variable in self.rad_values.values():
+                variable.set(SENSITIVITY_PRESETS[self.sensitivity_preset.get()] / 1000.0)
+            self.drift_enabled.set(True)
 
         self.temp_rows: Dict[str, tk.Frame] = {}
         self.dose_rows: Dict[str, tk.Frame] = {}
@@ -511,6 +544,14 @@ class TkDashboard:
         canvas.bind("<MouseWheel>", on_wheel)
         return body
 
+    def _apply_sensitivity_preset(self) -> None:
+        name = self.sensitivity_preset.get()
+        value = SENSITIVITY_PRESETS[name]
+        for sensor in SENSOR_CONFIGS:
+            self.rad_values[sensor.name].set((sensor.radiation_sensitivity if value is None else value) / 1000.0)
+        self.noise_value.set(self.sim.cfg.noise_std if value is None else measured_noise_std(self.sim.cfg.dt))
+        self._set_feedback(f"Sensor preset -> {name}")
+
     def _sync_artifact_targets(self) -> None:
         self.sim.see_targets = {name: bool(var.get()) for name, var in self.see_targets.items()}
         self.sim.readout_targets = {name: bool(var.get()) for name, var in self.readout_targets.items()}
@@ -621,9 +662,9 @@ class TkDashboard:
         tk.Scale(
             toolbar,
             variable=self.speed_value,
-            from_=1.0,
-            to=200.0,
-            resolution=1.0,
+            from_=self.speed_scale,
+            to=200.0 * self.speed_scale,
+            resolution=self.speed_scale,
             orient="horizontal",
             bg=PANEL,
             fg=TEXT,
@@ -730,6 +771,7 @@ class TkDashboard:
         self.chart_ref = LineChartCanvas(charts, "Reference Channel", "Frequency (kHz)")
         self.chart_raw = LineChartCanvas(charts, "Raw Oscillator Frequency", "Frequency (kHz)")
         self.chart_dose = LineChartCanvas(charts, "Dose Rate (Smoothed)", "Dose rate (Gy/s)")
+        self.chart_dose.ignore_outliers = True
         self.chart_temp = LineChartCanvas(charts, "Input Temperature", "Temperature (degC)")
 
         self.chart_ref.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
@@ -794,6 +836,7 @@ class TkDashboard:
             "- Simulation and Sensors: global noise and per-sensor sensitivity values (kHz/Gy display).\n"
             "- Temperature: input environment profile affecting temperature-sensitive behavior.\n"
             "- Dose Rate: radiation profile and trim controls (unit, profile mode).\n"
+            "- Sensor preset and slow drift: values measured on real FGD-03F sensors.\n"
             "- Artifacts: optional SEE and readout errors with sensor targeting.\n"
         )
 
@@ -834,10 +877,33 @@ class TkDashboard:
             self.noise_value,
             0.0,
             600.0,
-            res=5.0,
+            res=0.1,
             feedback_key="Noise",
             unit="Hz",
             help_text="Sensor noise standard deviation applied to all channels.",
+        )
+
+        tk.Checkbutton(
+            sim_section,
+            text="Measured slow drift",
+            variable=self.drift_enabled,
+            bg=PANEL,
+            fg=TEXT,
+            selectcolor=PANEL,
+            activebackground=PANEL,
+            activeforeground=TEXT,
+            command=lambda: self._set_feedback("Slow drift -> ON" if self.drift_enabled.get() else "Slow drift -> OFF"),
+        ).pack(anchor="w", pady=(6, 0))
+        self._create_scale_row(
+            sim_section,
+            "Drift scale",
+            self.drift_scale,
+            0.0,
+            3.0,
+            res=0.01,
+            feedback_key="Drift scale",
+            unit="x",
+            help_text="0.66 = measured in the linear range (lower limit), 1 = measured above it. Best seen in runs of days (--days 14).",
         )
 
         graph_display = tk.Frame(sim_section, bg=PANEL)
@@ -874,6 +940,18 @@ class TkDashboard:
 
         sensors_shell, sensors_section = self._create_collapsible_panel(left, "Sensor Parameters", expanded=True, padx=0, pady=0)
         sensors_shell.pack(fill="x", pady=(8, 0))
+        preset_row = tk.Frame(sensors_section, bg=PANEL)
+        preset_row.pack(fill="x")
+        tk.Label(preset_row, text="Preset", bg=PANEL, fg=TEXT, font=("Segoe UI", 9)).pack(side="left", padx=(0, 4))
+        preset_box = ttk.Combobox(
+            preset_row,
+            textvariable=self.sensitivity_preset,
+            values=list(SENSITIVITY_PRESETS),
+            width=20,
+            state="readonly",
+        )
+        preset_box.pack(side="left")
+        preset_box.bind("<<ComboboxSelected>>", lambda _e: self._apply_sensitivity_preset())
         for sensor in SENSOR_CONFIGS:
             self._label(sensors_section, sensor.name, bold=True).pack(anchor="w", pady=(4, 0))
             self._create_scale_row(
@@ -882,7 +960,7 @@ class TkDashboard:
                 self.rad_values[sensor.name],
                 10.0,
                 220.0,
-                res=0.5,
+                res=0.1,
                 feedback_key=f"{sensor.name} rad",
                 unit="kHz/Gy",
             )
@@ -1096,7 +1174,7 @@ class TkDashboard:
             "Sensor sample spacing",
             self.recon_spacing_sec,
             self.sim.cfg.dt,
-            10.0,
+            max(10.0, 60.0 * self.sim.cfg.dt),
             res=self.sim.cfg.dt,
             feedback_key="Sensor sample spacing",
             unit="s",
@@ -1110,7 +1188,7 @@ class TkDashboard:
             "Reconstruction points",
             self.recon_window_points,
             2.0,
-            400.0,
+            5000.0 if self.long_run else 400.0,
             res=1.0,
             feedback_key="Dose reconstruction points",
             unit="pts",
@@ -1287,8 +1365,11 @@ class TkDashboard:
         if self.rolling_view.get():
             return 30.0 * 60.0
 
+        if self.long_run:
+            return None
+
         # Auto mode keeps a bounded window to avoid progressive lag as history grows.
-        speed = self.speed_value.get()
+        speed = self.speed_value.get() / self.speed_scale
         if speed < 80.0:
             return 2.0 * 3600.0
         if speed < 120.0:
@@ -1312,6 +1393,8 @@ class TkDashboard:
 
     def _push_runtime(self) -> None:
         self.sim.noise_std = float(self.noise_value.get())
+        self.sim.drift_enabled = bool(self.drift_enabled.get())
+        self.sim.drift_scale = float(self.drift_scale.get())
         self.sim.see_enabled = bool(self.see_enabled.get())
         self.sim.see_rate_hr = float(self.see_rate.get())
         self.sim.see_mag_hz = float(self.see_mag.get())
@@ -1430,7 +1513,7 @@ class TkDashboard:
                 return np.concatenate([x_main, x_tail]), np.concatenate([y_avg, y_tail])
             return x_main, y_avg
 
-        speed = self.speed_value.get()
+        speed = self.speed_value.get() / self.speed_scale
         use_averaging = (
             kind == "line"
             and max_source_points is not None
@@ -1440,7 +1523,7 @@ class TkDashboard:
         for i, sensor in enumerate(SENSOR_CONFIGS):
             y = data_map[sensor.name][indices].copy() if indices.size else np.array([], dtype=float)
             if hide_recharge and y.size:
-                y[y >= self.sim.cfg.max_freq * 0.999] = np.nan
+                y[y == self.sim.cfg.max_freq] = np.nan
             if y_scale != 1.0 and y.size:
                 y = y * y_scale
 
@@ -1461,7 +1544,7 @@ class TkDashboard:
         indices = self._slice_indices()
         line_budget = max(800, int(self.plot_point_budget.get()))
         scatter_budget = max(400, line_budget // 2)
-        speed = self.speed_value.get()
+        speed = self.speed_value.get() / self.speed_scale
         source_budget = max(1200, line_budget * 3)
         if speed >= 120.0:
             source_budget = max(900, int(source_budget * 0.7))

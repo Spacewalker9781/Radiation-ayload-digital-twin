@@ -817,7 +817,7 @@ class Dashboard:
                 ax.autoscale_view()
 
             dose_traces = [self.sim.dose_data[s.name][start:idx] for s in self.sim.sensors]
-            y_lo, y_hi = robust_ylim(dose_traces, floor=0.0, fallback=(0.0, 1e-4))
+            y_lo, y_hi = robust_ylim(dose_traces, floor=-np.inf, fallback=(0.0, 1e-4))
             self.ax_dose.set_ylim(y_lo, y_hi)
             self.ax_dose.set_xlim(left=float(x[0]) if x.size else 0.0, right=float(x[-1]) if x.size else 1.0)
             apply_dose_axis_formatter(self.ax_dose)

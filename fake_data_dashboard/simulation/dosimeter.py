@@ -8,6 +8,7 @@ import numpy as np
 
 from ..config import SimConfig
 from ..models import SensorConfig
+from .drift import IN_RANGE_SCALE, simulate_drift
 
 
 class SensorState:
@@ -34,18 +35,22 @@ class SensorState:
             self.window[: keep.size] = keep
         self.window_idx = int(keep.size % window_size)
 
-    def push_true_freq(self, value: float) -> None:
-        """Push one true-frequency sample into circular history."""
+    def push_freq(self, value: float) -> None:
+        """Push one temperature-compensated measured frequency into circular history."""
         self.freq_hist[self.freq_hist_idx % len(self.freq_hist)] = value
         self.freq_hist_idx += 1
         self.freq_hist_count = min(len(self.freq_hist), self.freq_hist_count + 1)
 
     def freq_steps_ago(self, steps: int) -> float:
-        """Return true-frequency value from N steps ago if available."""
+        """Return the compensated frequency from N steps ago if available."""
         if steps < 0 or self.freq_hist_count <= steps:
             return np.nan
         idx = (self.freq_hist_idx - 1 - steps) % len(self.freq_hist)
         return float(self.freq_hist[idx])
+
+    def clear_history(self) -> None:
+        """Forget earlier frequencies, so that a recharge is never read as a dose."""
+        self.freq_hist_count = 0
 
     def append_dose(self, value: float) -> None:
         """Append one dose estimate to the moving average window."""
@@ -77,6 +82,8 @@ class DosimeterSimulator:
         self.readout_enabled = False
         self.readout_prob = 0.0
         self.readout_targets: Dict[str, bool] = {s.name: True for s in sensors}
+        self.drift_enabled = False
+        self.drift_scale = IN_RANGE_SCALE
         self.reconstruction_spacing_steps = 1
         self.reconstruction_window_points = max(1, int(cfg.moving_avg_window))
 
@@ -97,6 +104,9 @@ class DosimeterSimulator:
         self.ref_data = {s.name: np.full(n, np.nan) for s in self.sensors}
         self.dose_data = {s.name: np.full(n, np.nan) for s in self.sensors}
         self.cuml_data = {s.name: np.full(n, np.nan) for s in self.sensors}
+        # Seeded from the global generator, so np.random.seed() makes a run repeatable.
+        rng = np.random.default_rng(np.random.randint(0, 2**31 - 1))
+        self.drift_data = {s.name: simulate_drift(self.time, rng) for s in self.sensors}
         self.state = {s.name: SensorState(s, self.reconstruction_window_points) for s in self.sensors}
 
     def reset(self) -> None:
@@ -132,7 +142,7 @@ class DosimeterSimulator:
                 self.dose_data[sensor.name][index] = st.last_dose
                 self.cuml_data[sensor.name][index] = prev_c + inc
                 st.append_dose(np.nan)
-                st.push_true_freq(np.nan)
+                st.clear_history()
                 st.recharge_steps -= 1
                 if st.recharge_steps == 0:
                     st.freq = cfg.max_freq - temp_shift
@@ -144,7 +154,7 @@ class DosimeterSimulator:
                 self.dose_data[sensor.name][index] = st.last_dose
                 self.cuml_data[sensor.name][index] = prev_c + inc
                 st.append_dose(np.nan)
-                st.push_true_freq(np.nan)
+                st.clear_history()
                 st.just_recharged = False
                 st.freq = cfg.max_freq - temp_shift
                 continue
@@ -158,6 +168,8 @@ class DosimeterSimulator:
             prev_true = st.freq
             new_true = min(prev_true - dose_rate_gy_s * rad_sens * cfg.dt, prev_true)
             raw_freq = new_true + temp_shift + np.random.normal(0.0, self.noise_std)
+            if self.drift_enabled:
+                raw_freq += self.drift_scale * self.drift_data[sensor.name][index]
 
             if raw_freq <= cfg.min_freq:
                 st.recharge_steps = recharge_n
@@ -165,6 +177,7 @@ class DosimeterSimulator:
                 self.dose_data[sensor.name][index] = st.last_dose
                 self.cuml_data[sensor.name][index] = prev_c + inc
                 st.append_dose(np.nan)
+                st.clear_history()
                 continue
 
             if self.readout_enabled and self.readout_targets.get(sensor.name, False) and np.random.random() < self.readout_prob:
@@ -172,12 +185,14 @@ class DosimeterSimulator:
 
             self.raw_data[sensor.name][index] = raw_freq
             st.freq = new_true
-            st.push_true_freq(new_true)
+            # Reconstruct from what the instrument sees: measured frequency, corrected with the reference channel.
+            measured = raw_freq - temp_sens * (ref_value - sensor.ref_base)
+            st.push_freq(measured)
 
             prev_for_recon = st.freq_steps_ago(self.reconstruction_spacing_steps)
             if np.isfinite(prev_for_recon):
                 dt_eff = cfg.dt * self.reconstruction_spacing_steps
-                dose_raw = -((new_true - prev_for_recon) / dt_eff) / rad_sens
+                dose_raw = -((measured - prev_for_recon) / dt_eff) / rad_sens
             else:
                 dose_raw = np.nan
             st.append_dose(dose_raw)

@@ -65,7 +65,7 @@ def test_sensor_state_freq_history_returns_steps_ago() -> None:
     st = SensorState(sensor_cfg, window_size=4)
 
     for value in [10.0, 11.0, 12.0, 13.0]:
-        st.push_true_freq(value)
+        st.push_freq(value)
 
     assert st.freq_steps_ago(0) == pytest.approx(13.0)
     assert st.freq_steps_ago(2) == pytest.approx(11.0)
